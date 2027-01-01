@@ -1,7 +1,9 @@
-// End of job 2: turns what the agent left behind into a patch, its answer and the bill.
+// End of the job "fix": turns what the agent left behind into a patch, its answer and the bill.
 //
 // This still runs on the agent's machine. So whatever comes out of here is only material for the next two jobs, which
-// check it, and never something that they run or trust.
+// check it, and never something that they run or trust. And nothing out here opens the files of the agent: git starts programs
+// that the settings of a repository name, and the agent can have put some of its own into a subfolder. So tool.mjs, which is
+// still running, lets git do its work in the closed box.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -12,10 +14,16 @@ import { fail, isMain, output } from './common.mjs';
 const GIT = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.quotePath=false'];
 export const git = (args, options) => execFileSync('git', [...GIT, ...args], { maxBuffer: 64 * 1024 * 1024, ...options });
 
-/** Everything that changed since the tree `before` was written, new files included. */
-export function patchSince(before, cwd) {
-  git(['add', '--all'], { cwd });
-  return git(['diff', '--cached', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', before], { cwd });
+/** For the box: prints everything that has changed since the tree `before` was written, new files included. Or else the reason. */
+export const patchSince = (before) => `reason=$(mktemp)
+{ git add --all && git -c core.quotePath=false diff --cached --binary --full-index --no-renames --no-ext-diff --no-textconv ${before}; } 2> "$reason" || { cat "$reason"; exit 1; }`;
+
+/** Asks tool.mjs to run that. */
+export async function readPatch(kind, before) {
+  const answer = await fetch(`${process.env.TOOL_URL ?? 'http://127.0.0.1:4815'}/${kind}/${before}`);
+  const patch = Buffer.from(await answer.arrayBuffer());
+  if (!answer.ok) throw new Error(patch.toString());
+  return patch;
 }
 
 /** Codex keeps a log for every agent and helper. The last count in each one is the sum of its tokens. */
@@ -40,7 +48,7 @@ export function tokensUsed(codexHome) {
   return total.input ? total : null;
 }
 
-function main() {
+async function main() {
   const { BEFORE, CODEX, ANSWER, CODEX_HOME, MODEL, EFFORT, OUT } = process.env;
   const tokens = tokensUsed(CODEX_HOME || path.join(process.env.HOME, '.codex'));
   mkdirSync(OUT, { recursive: true });
@@ -48,12 +56,12 @@ function main() {
   // First of all, because the rest can fail on what the agent left behind. Then this still counts
   output({ paid: CODEX === 'success' || tokens !== null });
 
-  const patch = patchSince(BEFORE, process.cwd());
+  const patch = await readPatch('last-patch', BEFORE);
   writeFileSync(path.join(OUT, 'fix.patch'), patch);
   writeFileSync(path.join(OUT, 'answer.json'), ANSWER || '{}');
   output({ changed: patch.length > 0 });
 }
 
 if (isMain(import.meta)) {
-  try { main(); } catch (error) { fail(`The work of the agent could not be read: ${error.message}`); }
+  try { await main(); } catch (error) { fail(`The work of the agent could not be read: ${error.cause?.message ?? error.message}`); }
 }

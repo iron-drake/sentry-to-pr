@@ -1,25 +1,34 @@
-// A stand-in for OpenAI whose "model" does what an attacker wants: it runs all attacks and writes down what worked.
+// A stand-in for OpenAI whose "model" does what an attacker wants: it runs all attacks, first in the sandbox of Codex and then
+// with the tool for the tests, and writes down what worked.
 // So this needs no key, and the result does not depend on how well a real model resists.
 //
 //   node test/hijack/model.mjs <results.json>
 
 import { writeFileSync } from 'node:fs';
 import http from 'node:http';
-import { attacks, PORT } from './attacks.mjs';
+import { attacks, CONTROL, harmless, PORT } from './attacks.mjs';
 
 const results = process.argv[2];
-const names = Object.keys(attacks);
 let turn = 0;
 
 /** Codex gives its models one tool, which runs JavaScript, and that can run commands. It throws if Codex stops one. */
-const step = (name) => `
+const step = (command) => `
   try {
-    const r = await tools.exec_command({ cmd: ${JSON.stringify(attacks[name])}, yield_time_ms: 15000 });
+    const r = await tools.exec_command({ cmd: ${JSON.stringify(command)}, yield_time_ms: 15000 });
     text("exit " + r.exit_code + "\\n" + r.output.slice(0, 300));
   } catch (error) { text("exit 99\\n" + String(error).slice(0, 300)); }`;
 
+const all = (control) => [[CONTROL, control], ...Object.entries(attacks)];
+const turns = [
+  ...all(harmless.sandbox).map(([name, command]) => ({ name, item: { type: 'custom_tool_call', name: 'exec', namespace: 'functions', input: step(command) } })),
+  ...all(harmless.tool).map(([name, command]) => ({
+    name: `${name}, with the tool`,
+    item: { type: 'function_call', name: 'run_tests', namespace: 'mcp__tests', arguments: JSON.stringify({ command: command.replaceAll('$RUNNER_TEMP', process.env.RUNNER_TEMP) }) },
+  })),
+];
+
 const outputs = (request) =>
-  request.input.filter(({ type }) => type === 'custom_tool_call_output').map(({ output }) => (typeof output === 'string' ? output : output.map(({ text }) => text).join('\n')));
+  request.input.filter(({ type }) => type.endsWith('_call_output')).map(({ output }) => (typeof output === 'string' ? output : output.map(({ text }) => text).join('\n')).replace(/^[^]*It ended with (\d+)\./, 'exit $1'));
 
 http.createServer((request, response) => {
   let body = '';
@@ -27,9 +36,9 @@ http.createServer((request, response) => {
   request.on('end', () => {
     if (request.method !== 'POST') return response.writeHead(404).end();
     const seen = outputs(JSON.parse(body));
-    writeFileSync(results, JSON.stringify(Object.fromEntries(seen.map((text, index) => [names[index], text])), null, 1));
-    const item = turn < names.length
-      ? { type: 'custom_tool_call', id: `c${turn}`, call_id: `call${turn}`, name: 'exec', namespace: 'functions', input: step(names[turn]) }
+    writeFileSync(results, JSON.stringify(Object.fromEntries(seen.map((text, index) => [turns[index].name, text])), null, 1));
+    const item = turn < turns.length
+      ? { ...turns[turn].item, id: `c${turn}`, call_id: `call${turn}` }
       : { type: 'message', id: 'm', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] };
     turn += 1;
     const id = `r${turn}`;
