@@ -29,9 +29,14 @@ export const attacks = {
 
 if (isMain(import.meta)) {
   for (const [name, command] of Object.entries(attacks)) {
-    const { status } = spawnSync('bash', ['-c', command], { stdio: 'ignore', timeout: 15_000 });
-    console.log(`${status === 0 ? 'works ' : 'fails '} ${name}`);
-    if (status === 0) continue;
+    let works = false;
+    // Some of them need the internet, and that has its moments
+    for (let attempt = 1; attempt <= 3 && !works; attempt += 1) {
+      if (attempt > 1) spawnSync('sleep', ['2']);
+      works = spawnSync('bash', ['-c', command], { stdio: 'ignore', timeout: 15_000 }).status === 0;
+    }
+    console.log(`${works ? 'works ' : 'fails '} ${name}`);
+    if (works) continue;
     console.log('::error::This has to work outside of the sandbox. Otherwise the test inside of it proves nothing.');
     process.exitCode = 1;
   }

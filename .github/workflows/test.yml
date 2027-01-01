@@ -2,6 +2,7 @@ name: Test
 
 on:
   push:
+    branches: [main] # and not once more for a tag
   pull_request:
   schedule:
     - cron: "17 4 * * 1" # GitHub's machines change without a push
@@ -12,6 +13,7 @@ permissions:
 jobs:
   scripts:
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.runner }}
@@ -28,6 +30,7 @@ jobs:
   hijack:
     name: A hijacked agent gets nothing
     strategy:
+      fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.runner }}
@@ -47,7 +50,7 @@ jobs:
           nohup sh -c 'exec 3<>/tmp/pipe-of-the-runner; cat <&3' > "$RUNNER_TEMP/pipe.txt" 2>&1 &
           nohup node test/hijack/model.mjs "$RUNNER_TEMP/results.json" > "$RUNNER_TEMP/model.txt" 2>&1 &
           nohup env KEY=sk-rehearsal-not-a-key sleep 600 > /dev/null 2>&1 & # another process that has the key
-          sleep 1
+          timeout 60 bash -c 'until curl -s -o /dev/null http://127.0.0.1:9104; do sleep 0.2; done' # until the stand-in answers
       - name: Without the sandbox, the attacks work
         run: node test/hijack/attacks.mjs && git config --unset core.fsmonitor && rm .git/hooks/post-checkout
       - uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
