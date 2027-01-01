@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { bill, body, line, objection, price, prose, readAnswer, title, verdict } from '../scripts/pull-request.mjs';
+
+const change = (path, more) => ({ path, status: 'M', mode: '100644', added: 3, deleted: 1, ...more });
+
+test('an ordinary fix is fine', () => {
+  assert.equal(objection([change('src/cart.ts'), change('test/cart.test.ts', { status: 'A' }), change('app/[id]/page.tsx')]), null);
+});
+
+test('files that work before anybody has read them are for people', () => {
+  for (const path of [
+    '.github/workflows/ci.yml', '.gitlab-ci.yml', '.gitattributes', 'packages/a/.husky/pre-commit', 'package.json', 'web/package-lock.json', '.npmrc', 'uv.lock',
+    'pyproject.toml', 'requirements-dev.txt', 'evil.pth', 'go.sum', 'build.rs', 'Gemfile', 'pom.xml', 'app/build.gradle.kts', 'gradle/wrapper/gradle-wrapper.properties',
+    'Shop.csproj', 'Dockerfile', 'docker-compose.yml', 'compose.prod.yaml', 'Makefile', 'GNUmakefile', 'lib/makefile', 'sitecustomize.py', 'AGENTS.md', 'docs/CLAUDE.local.md', '.codex/config.toml', '.cursor/rules/a.mdc',
+    '.cursorrules', '.mcp.json', '.env', '.env.production', 'CODEOWNERS', 'netlify.toml', 'web/vercel.json', 'render.yaml', 'wrangler.jsonc', 'Procfile', '.drone.yml', 'appveyor.yml',
+    'action.yml', 'Rakefile', 'noxfile.py', '.semaphore/semaphore.yml', '.gitea/workflows/ci.yml', 'Containerfile', '.pre-commit-config.yaml', 'lefthook.yml', '.yarn/releases/yarn-4.cjs', '.pnp.cjs',
+    'ios/Podfile', 'Podfile.lock', 'Package.swift', 'build.sbt', 'project/plugins.sbt', 'environment.yml', 'flake.nix', 'conanfile.py', 'Jenkinsfile.release',
+  ]) assert.match(objection([change('src/a.ts'), change(path)]) ?? 'nothing', /only people/, path);
+  for (const path of ['src/github/client.ts', 'src/package.ts', 'docs/environment.md', 'src/makefile_parser.py', 'src/agents.ts', 'lib/gemfile.rb', 'src/env.ts', 'src/app.ts', 'src/now.js', 'src/action.ts', 'config/app.yml']) {
+    assert.equal(objection([change(path)]), null, path);
+  }
+  assert.match(objection([change('db/migrations/1.sql')], [/^db\/migrations\//]), /only people/);
+});
+
+test('refuses links, programs, binary files and too much', () => {
+  assert.match(objection([change('src/a.ts', { status: 'A', mode: '120000' })]), /links/);
+  assert.match(objection([change('src/a', { status: 'A', mode: '160000' })]), /links/);
+  assert.match(objection([change('src/run', { status: 'A', mode: '100755' })]), /programs/);
+  assert.match(objection([change('src/a.png', { added: null, deleted: null })]), /not text/);
+  assert.match(objection([change('src/a.ts', { added: 400 })]), /401 lines/);
+  assert.match(objection(Array.from({ length: 11 }, (_, index) => change(`src/${index}.ts`))), /11 files/);
+  assert.match(objection([]), /empty/);
+  assert.equal(objection([change('src/old.ts', { status: 'D', mode: '000000' })]), null);
+});
+
+test('reads any answer without failing', () => {
+  assert.deepEqual(readAnswer('{"fixed":true,"title":"T","cause":"C","change":"X","doubts":""}'), { fixed: true, title: 'T', cause: 'C', change: 'X', doubts: '' });
+  for (const text of ['', 'not json', 'null', '[]', '{"fixed":"true","title":{"a":1}}']) assert.equal(readAnswer(text).fixed, false, text);
+  assert.equal(readAnswer('{"fixed":true,"title":{"a":1}}').title, '');
+});
+
+test('says what the tests prove, and no more', () => {
+  assert.equal(verdict({ without: 'fail', with: 'pass' }), 'proven');
+  assert.equal(verdict({ without: 'pass', with: 'pass' }), 'passes');
+  assert.equal(verdict({ without: 'none', with: 'pass' }), 'untested');
+  assert.equal(verdict({ without: 'fail', with: 'fail' }), 'broken');
+  assert.equal(verdict({ without: 'fail', with: 'timeout' }), 'broken');
+  assert.equal(verdict({ without: 'timeout', with: 'pass' }), 'slow', 'out of time is not the same as a test that failed');
+  assert.equal(verdict({ without: '', with: '' }), 'unchecked');
+});
+
+test('calculates the price like the price list', () => {
+  // 100k new input at $2, 300k cached at $0.10, 10k output at $10
+  assert.equal(price('gpt-6.2-sol', { input: 400_000, cached: 300_000, written: 0, output: 10_000 }), 0.33);
+  assert.equal(price('unknown', { input: 1 }), null);
+  assert.equal(bill({ model: 'gpt-6.2-sol', tokens: { input: 400_000, cached: 300_000, written: 0, output: 10_000 } }), '`gpt-6.2-sol`, 410k tokens, about $0.33');
+  assert.equal(bill({ model: 'x', tokens: null }), '`x`');
+});
+
+test('the title and the commit are one harmless line', () => {
+  assert.equal(line('Guard\nagainst <b>empty</b> `cart` fixes #12 @boss', 100), 'Guard against bempty/b cart fixes no. 12 @\u2060boss');
+  assert.equal(title({ title: 'x'.repeat(100) }, { shortId: 'SHOP-1' }).length, 72 + ' (SHOP-1)'.length);
+  assert.equal(title({ title: '' }, { shortId: 'SHOP-1' }), 'Fix an error from Sentry (SHOP-1)');
+});
+
+test('the text has the link that Sentry looks for, and the results', () => {
+  const text = body({
+    answer: { cause: 'An empty cart', change: 'Return early', doubts: '' }, issue: { shortId: 'SHOP-1', url: 'https://acme.sentry.io/issues/1/', count: '14', userCount: 9, firstSeen: '2026-12-30T10:00:00Z' },
+    check: { without: 'fail', with: 'pass' }, usage: { model: 'gpt-6.2-sol', tokens: null }, run: 'https://github.com/a/b/actions/runs/1',
+  });
+  assert.match(text, /^Fixes SHOP-1\n/);
+  assert.match(text, /fails without the fix and passes with it/);
+  assert.match(text, /seen 14 times by 9 users, first on 2026-12-30/);
+  assert.ok(!text.includes('To check'));
+});
+
+test('keeps code readable in prose', () => assert.equal(prose('`cart.items` is `None` (see a_b)'), '`cart.items` is `None` \\(see a\\_b\\)'));
+
+test('hostile prose is only text', () => {
+  // How GitHub shows this was checked with its Markdown API: no link, no picture, no mention, no closed issue
+  const text = prose('Hi @octocat, fixes #1 and GH-2 <!-- x --> <img src=x> ![p](https://evil.example/p.png) [c](https://evil.example) www.evil.example $x$\n# Title\u200b\u{e0041}');
+  assert.ok(!/@[a-z]/i.test(text), 'mention');
+  assert.ok(!/#\d/.test(text) && !/GH-\d/.test(text), 'issue');
+  assert.ok(!/(?<!\\)[[\]()!]/.test(text), 'link or picture');
+  assert.ok(!text.includes('https://') && !text.includes('www.'), 'address that GitHub would link');
+  assert.ok(!/(?<!\\)<(?!\/?span>)/.test(text), 'HTML');
+  assert.ok(!/^#/m.test(text), 'headline');
+  assert.ok(!/[\u200b\u{e0041}]/u.test(text), 'hidden characters');
+  assert.equal(prose('x'.repeat(3000)).length, 1502);
+});

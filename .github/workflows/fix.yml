@@ -1,0 +1,332 @@
+# Sentry issue in, draft pull request out. Your repository calls this workflow, see examples/sentry-to-pr.yml.
+#
+# Four jobs, and each one gets a machine of its own. Where the AI or its code runs, there is nothing to steal within reach
+# and no way out. Where there are tokens and a network, there is no AI, and nothing that it wrote is started.
+#
+#   collect   reads the issue from Sentry        has the Sentry token      no AI, no code from the application
+#   fix       Codex changes the code             has the OpenAI key        behind a proxy. No network for the agent
+#   check     runs the tests                     has nothing               no network for the tests
+#   propose   opens the pull request             has a token that writes   no AI, starts nothing from the patch
+
+name: Sentry to PR
+
+on:
+  workflow_call:
+    inputs:
+      issue:
+        description: Number or address of a Sentry issue. Without one, the workflow looks for the next one itself
+        type: string
+        default: ""
+      sentry-org:
+        description: Slug of the organization in Sentry
+        type: string
+        required: true
+      sentry-project:
+        description: Slug of the project in Sentry. This and the next two are only needed to look for issues
+        type: string
+        default: ""
+      sentry-environment:
+        description: Leave it empty for all environments
+        type: string
+        default: production
+      search:
+        description: What is worth an attempt, in the language of Sentry's own search
+        type: string
+        default: is:unresolved issue.category:error age:-7d times_seen:>=3
+      sentry-url:
+        description: Another Sentry, such as https://de.sentry.io for organizations in the EU, or your own server
+        type: string
+        default: https://sentry.io
+      setup:
+        description: Installs what the tests need. The only step with network, and it runs before the AI
+        type: string
+        default: ""
+      test:
+        description: Runs the tests. Has to work without network. Leave it empty to skip the check
+        type: string
+        default: ""
+      test-minutes:
+        description: How long the tests may take. They run twice, without and with the fix
+        type: number
+        default: 10
+      model:
+        type: string
+        default: gpt-6.2-sol
+      effort:
+        description: How long the model thinks (low, medium, high)
+        type: string
+        default: medium
+      per-day:
+        description: Attempts within 24 hours, for the whole repository. Those that cost nothing do not count
+        type: number
+        default: 10
+      max-open:
+        description: Start nothing while so many pull requests of sentry-to-pr are open in the repository
+        type: number
+        default: 5
+      force:
+        description: Try the given issue, even if it was tried before, looks like an outage, or has no file of this repository in its stack trace
+        type: boolean
+        default: false
+      protect:
+        description: More files that the AI may not change, as regular expressions, one per line
+        type: string
+        default: ""
+      draft:
+        type: boolean
+        default: true
+      allow-public:
+        description: Accept that everybody can read what Sentry recorded, because the repository is public
+        type: boolean
+        default: false
+      runner:
+        description: Machine for the jobs that install and test the application
+        type: string
+        default: ubuntu-latest
+      openai-url:
+        description: Another endpoint for the Responses API, such as the one of Azure
+        type: string
+        default: ""
+    secrets:
+      sentry-token:
+        description: Token that may read issues of this project, nothing else
+        required: true
+      openai-key:
+        required: true
+      setup-token:
+        description: For private packages. Only the setup gets it, as $SETUP_TOKEN. Do not let it write this to a file
+        required: false
+    outputs:
+      pull-request:
+        description: Address of the pull request, or empty
+        value: ${{ jobs.propose.outputs.url }}
+
+permissions: {}
+
+jobs:
+  collect:
+    name: Read the issue
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      go: ${{ steps.collect.outputs.go }}
+      id: ${{ steps.collect.outputs.id }}
+      sha: ${{ steps.collect.outputs.sha }}
+      brief: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      # The scripts next to this workflow, in exactly the version that was called
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - id: collect
+        run: node scripts/collect.mjs
+        env:
+          ISSUE: ${{ inputs.issue }}
+          FORCE: ${{ inputs.force }}
+          PER_DAY: ${{ inputs.per-day }}
+          MAX_OPEN: ${{ inputs.max-open }}
+          ALLOW_PUBLIC: ${{ inputs.allow-public }}
+          TEST_COMMAND: ${{ inputs.test }}
+          SENTRY_URL: ${{ inputs.sentry-url }}
+          SENTRY_ORG: ${{ inputs.sentry-org }}
+          SENTRY_PROJECT: ${{ inputs.sentry-project }}
+          SENTRY_ENVIRONMENT: ${{ inputs.sentry-environment }}
+          SEARCH: ${{ inputs.search }}
+          SENTRY_TOKEN: ${{ secrets.sentry-token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OUT: ${{ runner.temp }}/brief
+      - id: upload
+        if: steps.collect.outputs.go == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sentry-brief
+          path: ${{ runner.temp }}/brief
+          retention-days: 30 # as long as GitHub lets you run a job again
+          overwrite: true
+          if-no-files-found: error
+
+  fix:
+    name: Find and fix the cause
+    needs: collect
+    if: needs.collect.outputs.go == 'true'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    cache-mode: read # otherwise this could leave something in the cache that a release picks up later
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.pack.outputs.changed }}
+      work: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.collect.outputs.sha }}
+          fetch-depth: 50
+          persist-credentials: false
+      - name: Set up the application
+        if: inputs.setup != ''
+        run: ${{ inputs.setup }}
+        shell: bash
+        env:
+          SETUP_TOKEN: ${{ secrets.setup-token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.collect.outputs.brief }}
+          path: ${{ runner.temp }}/brief
+          merge-multiple: true
+      - id: before
+        run: |
+          mkdir -p ~/.codex "$RUNNER_TEMP/agent"
+          cp "$RUNNER_TEMP/brief/codex.toml" ~/.codex/config.toml
+          # What the setup changed is not the work of the agent
+          git add --all
+          echo "tree=$(git write-tree)" >> "$GITHUB_OUTPUT"
+      # The memory of this workflow, written before anything costs money. An issue with a file of the first name is not
+      # tried again, and "per-day" counts those with the second. Whatever happens from here on, it is not paid for twice.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sentry-${{ needs.collect.outputs.id }}
+          path: ${{ runner.temp }}/brief/issue.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sentry-attempt
+          path: ${{ runner.temp }}/brief/issue.json
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+      - id: codex
+        timeout-minutes: 30
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        env:
+          TMPDIR: ${{ runner.temp }}/agent
+        with:
+          openai-api-key: ${{ secrets.openai-key }}
+          responses-api-endpoint: ${{ inputs.openai-url }}
+          codex-version: 0.180.0
+          model: ${{ inputs.model }}
+          effort: ${{ inputs.effort }}
+          prompt-file: ${{ runner.temp }}/brief/prompt.md
+          output-schema-file: ${{ runner.temp }}/brief/answer.schema.json
+          permission-profile: fix # defined in codex.toml
+          safety-strategy: drop-sudo
+          codex-args: '["--no-subagents"]'
+          # Lets from-github-issue.yml start this, which GitHub counts as a bot. A schedule runs in the name of whoever wrote
+          # its line last, and has to go on when that person leaves
+          allow-bots: true
+          allow-users: ${{ github.event_name == 'schedule' && github.actor || '' }}
+      - id: pack
+        if: always() && steps.before.outcome == 'success'
+        run: node "$RUNNER_TEMP/brief/scripts/pack.mjs"
+        env:
+          BEFORE: ${{ steps.before.outputs.tree }}
+          CODEX: ${{ steps.codex.outcome }}
+          ANSWER: ${{ steps.codex.outputs.final-message }}
+          MODEL: ${{ inputs.model }}
+          EFFORT: ${{ inputs.effort }}
+          OUT: ${{ runner.temp }}/work
+      - id: upload
+        if: always() && steps.pack.outputs.paid == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sentry-work
+          path: ${{ runner.temp }}/work
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+      # Takes the two files from above back: Codex could not begin, for example because the key has reached its limit
+      - if: always() && steps.pack.outputs.paid == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sentry-free
+          path: ${{ runner.temp }}/work/usage.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+  check:
+    name: Run the tests
+    needs: [collect, fix]
+    if: needs.fix.outputs.changed == 'true' && inputs.test != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120 # the tests have a limit of their own
+    cache-mode: read # otherwise this could leave something in the cache that a release picks up later
+    permissions:
+      contents: read
+    outputs:
+      without: ${{ steps.check.outputs.without }}
+      with: ${{ steps.check.outputs.with }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.collect.outputs.sha }}
+          persist-credentials: false
+      - name: Set up the application
+        if: inputs.setup != ''
+        run: ${{ inputs.setup }}
+        shell: bash
+        env:
+          SETUP_TOKEN: ${{ secrets.setup-token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.collect.outputs.brief }}
+          path: ${{ runner.temp }}/brief
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.fix.outputs.work }}
+          path: ${{ runner.temp }}/work
+          merge-multiple: true
+      - id: check
+        run: node "$RUNNER_TEMP/brief/scripts/check.mjs"
+        env:
+          PATCH: ${{ runner.temp }}/work/fix.patch
+          TEST_COMMAND: ${{ inputs.test }}
+          MINUTES: ${{ inputs.test-minutes }}
+
+  propose:
+    name: Open the pull request
+    needs: [collect, fix, check]
+    if: ${{ !cancelled() && needs.fix.result == 'success' && (needs.check.result == 'success' || needs.check.result == 'skipped') }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      url: ${{ steps.propose.outputs.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.collect.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.collect.outputs.brief }}
+          path: ${{ runner.temp }}/brief
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.fix.outputs.work }}
+          path: ${{ runner.temp }}/work
+          merge-multiple: true
+      - id: propose
+        run: node "$RUNNER_TEMP/brief/scripts/propose.mjs"
+        env:
+          BRIEF: ${{ runner.temp }}/brief
+          WORK: ${{ runner.temp }}/work
+          CHECK: ${{ needs.check.result }}
+          WITHOUT: ${{ needs.check.outputs.without }}
+          WITH: ${{ needs.check.outputs.with }}
+          DRAFT: ${{ inputs.draft }}
+          PROTECT: ${{ inputs.protect }}
+          COPIED: ${{ job.workflow_repository == github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}

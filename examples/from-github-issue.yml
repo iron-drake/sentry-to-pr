@@ -1,0 +1,38 @@
+# Starts the workflow for every GitHub issue that Sentry creates. No relay needed. There are two ways to get such an issue:
+#
+#   A person creates it in Sentry, with "Link Issue" next to the error    from Sentry's Team plan
+#   An alert with the action "GitHub" creates it                          from the Business plan
+#
+# The stack trace becomes part of the GitHub issue, so this is only for private repositories.
+# Copy this to .github/workflows/sentry-from-issue.yml.
+
+name: Sentry issue from GitHub
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  actions: write
+
+jobs:
+  pass-on:
+    if: github.event.issue.user.login == 'sentry[bot]'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - env:
+          BODY: ${{ github.event.issue.body }}
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          # Only the first line of this kind counts. What follows is the error, whose text somebody else may have chosen.
+          issue=$(sed -nE '/^Sentry Issue: /{s#^Sentry Issue: \[[^]]+\]\(https://[^ )]+/issues/([0-9]+)/?[^ )]*\).*#\1#p;q}' <<< "$BODY")
+          if [ -z "$issue" ]; then
+            if grep --quiet '^Sentry Feedback: ' <<< "$BODY"; then exit 0; fi # what a user wrote, so there is no error
+            echo "::error::There is no link to a Sentry issue in this GitHub issue."
+            exit 1
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/sentry-to-pr.yml/dispatches" \
+            --raw-field ref="$BRANCH" --raw-field "inputs[issue]=$issue" --jq .html_url

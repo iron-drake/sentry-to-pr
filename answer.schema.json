@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["fixed", "title", "cause", "change", "doubts"],
+  "properties": {
+    "fixed": {
+      "type": "boolean",
+      "description": "True only if your changes remove the cause of the error"
+    },
+    "title": {
+      "type": "string",
+      "description": "What the change does, as the subject of a commit, at most 60 characters. Empty if you gave up"
+    },
+    "cause": {
+      "type": "string",
+      "description": "How the error comes about: which input or state, and which code lets it through. If you gave up: what you found and what is missing. At most five sentences"
+    },
+    "change": {
+      "type": "string",
+      "description": "What you changed, and why there. At most three sentences. Empty if you gave up"
+    },
+    "doubts": {
+      "type": "string",
+      "description": "What the reviewer should check, and what you could not verify. Empty if there is nothing"
+    }
+  }
+}

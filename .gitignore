@@ -1,0 +1,5 @@
+node_modules
+.wrangler
+.dev.vars
+# The article is published on Substack, not here
+article

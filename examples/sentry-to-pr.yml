@@ -1,0 +1,44 @@
+# Copy this to .github/workflows/sentry-to-pr.yml in the repository of your application.
+
+name: Sentry to PR
+run-name: ${{ inputs.issue && format('Sentry issue {0}', inputs.issue) || 'Next Sentry issue' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Number or address of a Sentry issue. Leave it empty for the next new one
+      force:
+        description: Try again, even if it was tried before
+        type: boolean
+        default: false
+  # With these two lines, the workflow asks Sentry every hour for new errors that keep coming back, and takes the one with
+  # the most users that it has not tried yet. It only looks in the environment that you name at the end.
+  # schedule:
+  #   - cron: "23 * * * *"
+
+# One after the other. So the limit per day also holds when a bad release causes thirty new issues at once.
+concurrency:
+  group: sentry-to-pr
+  queue: max
+
+permissions: {}
+
+jobs:
+  sentry-to-pr:
+    uses: iron-drake/sentry-to-pr/.github/workflows/fix.yml@v1
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    with:
+      issue: ${{ inputs.issue }}
+      force: ${{ inputs.force || false }}
+      sentry-org: acme
+      sentry-project: storefront
+      sentry-environment: production # as Sentry calls it. Next.js on Vercel, for example, may send vercel-production
+      setup: npm ci
+      test: npm test
+    secrets:
+      sentry-token: ${{ secrets.SENTRY_TOKEN }}
+      openai-key: ${{ secrets.OPENAI_API_KEY }}

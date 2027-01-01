@@ -1,0 +1,46 @@
+# Without Codex: asks Sentry's own agent Seer to fix errors that keep coming back, and to open the pull requests.
+#
+# In Sentry, Seer only starts by itself with new errors for Enterprise customers, but its API can be called from the Team
+# plan on. This follows Sentry's documentation and source code of 2026-12-31. It was not tried with a real account.
+# Some older customers have a schedule for Seer already. Look at the project's settings for Seer first, or you pay twice.
+#
+# It starts one fix an hour, because a run that begins when the credit is nearly used up dies halfway. You can set a daily
+# limit in Sentry, where you manage the Seer wallet.
+#
+# It needs Sentry's GitHub app, Seer credit, and the token of an internal integration with "Issue & Event: Read & Write".
+# Seer refuses the token of a service account. In Seer's settings, the repository has to be connected to the project, and
+# opening pull requests has to be allowed. Without that, runs end at the code changes from January 12, 2027 on.
+# Copy this to .github/workflows/sentry-seer.yml. You do not need any other file of this project then.
+
+name: Sentry Seer
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  seer:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - env:
+          SENTRY_TOKEN: ${{ secrets.SENTRY_SEER_TOKEN }}
+          SENTRY_API: https://sentry.io/api/0/organizations/acme # for organizations in the EU: https://de.sentry.io/...
+          PROJECT: storefront
+          ENVIRONMENT: production # as Sentry calls it
+          QUERY: is:unresolved issue.category:error age:-7d times_seen:>=3
+        shell: bash
+        run: |
+          sentry() { curl --fail-with-body --silent --show-error --header "Authorization: Bearer $SENTRY_TOKEN" "$@"; }
+          issues=$(sentry --get "$SENTRY_API/issues/" --data-urlencode "project=$PROJECT" --data-urlencode "environment=$ENVIRONMENT" \
+            --data-urlencode "query=$QUERY" --data-urlencode "sort=user" --data-urlencode "limit=100" |
+            jq --raw-output '.[].id')
+          for issue in $issues; do
+            # Seer remembers what it has tried, also if that failed
+            if [ "$(sentry "$SENTRY_API/issues/$issue/autofix/" | jq .autofix)" != null ]; then continue; fi
+            sentry --json '{"stopping_point": "open_pr"}' "$SENTRY_API/issues/$issue/autofix/"
+            break
+          done

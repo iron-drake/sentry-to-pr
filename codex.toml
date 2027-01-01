@@ -1,0 +1,26 @@
+# What Codex may do on the machine that it works on. The workflow puts this into ~/.codex/config.toml.
+
+approval_policy = "never" # there is nobody to ask
+web_search = "disabled" # runs on OpenAI's servers, so the sandbox would not stop it
+
+[features]
+network_proxy = true # belongs to the network at the end of this file. Without it, that would be wide open
+
+[shell_environment_policy]
+ignore_default_excludes = false # hides variables with KEY, SECRET or TOKEN in their name, which Codex passes on by default
+
+[permissions.fix]
+description = "Read the machine, write to the repository, no way out, no shared temporary files"
+extends = ":workspace"
+
+[permissions.fix.filesystem]
+# GitHub's runner keeps debug pipes in /tmp. In 2026, researchers used them to get out of this sandbox and to read the
+# secrets of the job from the runner's memory. The agent gets a folder of its own instead, see TMPDIR in the workflow.
+":slash_tmp" = "deny"
+
+[permissions.fix.network]
+# Gives the commands a network of their own. There is nothing in it but a proxy by Codex, and that refuses every address,
+# because this file does not allow any. With "false", nothing could get out either, but Codex would block so much that many
+# tests fail or hang: everything that opens a port, FastAPI's test client, execSync in Node.
+enabled = true
+enable_socks5 = false

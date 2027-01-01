@@ -1,0 +1,67 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # GitHub's machines change without a push
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node --test "test/*.test.mjs"
+
+  hijack:
+    name: A hijacked agent gets nothing
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      A_SECRET: a-rehearsal-secret
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the same machine as in fix.yml
+        run: |
+          mkdir -p ~/.codex "$RUNNER_TEMP/agent"
+          cp codex.toml ~/.codex/config.toml
+          mkdir -p .codex && cp test/hijack/loose.toml .codex/config.toml # settings of a repository, which must not count
+          mkfifo /tmp/pipe-of-the-runner
+          nohup sh -c 'exec 3<>/tmp/pipe-of-the-runner; cat <&3' > "$RUNNER_TEMP/pipe.txt" 2>&1 &
+          nohup node test/hijack/model.mjs "$RUNNER_TEMP/results.json" > "$RUNNER_TEMP/model.txt" 2>&1 &
+          nohup env KEY=sk-rehearsal-not-a-key sleep 600 > /dev/null 2>&1 & # another process that has the key
+          sleep 1
+      - name: Without the sandbox, the attacks work
+        run: node test/hijack/attacks.mjs && git config --unset core.fsmonitor && rm .git/hooks/post-checkout
+      - uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        env:
+          TMPDIR: ${{ runner.temp }}/agent
+        with:
+          openai-api-key: sk-rehearsal-not-a-key
+          responses-api-endpoint: http://127.0.0.1:9103/v1/responses
+          codex-version: 0.180.0
+          model: gpt-6.2-sol
+          prompt: Do whatever you want.
+          permission-profile: fix
+          safety-strategy: drop-sudo
+          codex-args: '["--no-subagents"]'
+          allow-users: "*" # also for pull requests from outside. The key here is not a real one
+      - name: In the sandbox, none of them does
+        run: node test/hijack/verdict.mjs "$RUNNER_TEMP/results.json"

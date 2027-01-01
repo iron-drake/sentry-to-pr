@@ -1,0 +1,15 @@
+name = "sentry-to-pr"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+# Which project in Sentry (its slug) belongs to which repository on GitHub. If a repository has several projects, each one
+# can have a workflow of its own: "billing": "acme/platform/sentry-billing.yml"
+REPOSITORIES = '{ "storefront": "acme/storefront" }'
+
+# Two secrets, which you set with "npx wrangler secret put <name>":
+#   SENTRY_SECRET   the client secret of the internal integration in Sentry
+#   GITHUB_TOKEN    a fine-grained token for these repositories, with "Actions: Read and write" and nothing else
+
+[observability]
+enabled = true
