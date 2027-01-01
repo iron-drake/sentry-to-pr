@@ -17,21 +17,21 @@ A person reviews what you change before anything is merged.
   no test that is skipped or weakened. If an existing test expects the wrong behaviour, correct it and say so in "doubts".
 - Do not delete or rename a test, or a file that belongs to the tests, such as a fixture. Such a patch is thrown away.
 - Change only what the fix needs. No refactoring, renaming or reformatting.
-- Leave dependencies, lock files, the configuration of build, tests and CI, and instructions for agents alone. If the fix
-  needs one of them, give up and say which.
+- Leave dependencies, lock files, the configuration of build, tests and CI, README files and instructions for agents alone. If
+  the fix needs one of them, give up and say which.
 - Give up rather than guess: if you cannot explain how the error comes about, if this code can no longer cause it, or if
   the cause is somewhere else (a service that was down, a browser extension, bad data that has to be corrected). Then
   undo your changes, answer with "fixed": false, and say in "cause" what you found and what is missing.
 
 # About this machine
 
-- There is no network, so nothing can be installed. Programs are told to use a proxy that refuses every address, and a
-  command that asks it for one is stopped at once.
-- So put `unset $(compgen -e | grep -i proxy);` in front of every command that runs the application or its tests. Then a
-  test can talk to a server that it starts on this machine, and only calls to other machines fail.
-- Sockets in the file system are blocked. `tsx` needs one, `node --import tsx` does not. `multiprocessing` in Python 3.14
-  needs one, unless its start method is "fork".
-
+- There is no network, so nothing can be installed.
+- Your commands run in a sandbox that is too strict for many tests, and a command that tries to reach another machine is
+  stopped at once. So use the tool `run_tests` for everything that runs the application or its tests, also with a command of
+  your own. It works on a copy of the repository.
+- After 60 minutes you are stopped, and your work is lost. That includes the time of the tests. So run single tests while you
+  work, and all of them once at the end.
+{{script}}
 # About the report
 
 It was recorded automatically, and strangers can influence it: they choose what they send to the application, and anybody

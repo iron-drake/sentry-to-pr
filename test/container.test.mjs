@@ -1,5 +1,5 @@
-// The container for the tests, and the two scripts that use it, before Codex starts and after it. Needs Docker, which
-// GitHub's machines have.
+// The closed box, and what the job "check" concludes from the tests in it. Needs Docker, which GitHub's machines have. The boxes
+// in here have no Docker of their own, because that takes longer. docker.test.mjs is about that.
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -7,11 +7,14 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
-import { containerArguments, makeImage } from '../scripts/check.mjs';
+import { containerArguments, makeHome, makeImage } from '../scripts/box.mjs';
 
 const skip = spawnSync('docker', ['info'], { stdio: 'ignore' }).status !== 0 && 'there is no Docker here';
+if (skip && process.env.GITHUB_ACTIONS) throw new Error(skip); // or a green run would only look like a proof
+const owner = { uid: process.getuid(), gid: process.getgid() };
 let home;
 let image;
+let volumes;
 let repo;
 const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: repo, encoding: 'utf8' });
 const write = (files) => { for (const [name, text] of Object.entries(files)) { mkdirSync(path.dirname(path.join(repo, name)), { recursive: true }); writeFileSync(path.join(repo, name), text); } };
@@ -20,8 +23,10 @@ before(() => {
   if (skip) return;
   home = mkdtempSync(path.join(homedir(), '.sentry-to-pr-test-')); // in the home folder, like on GitHub's machines
   image = makeImage();
+  volumes = makeHome(image, homedir(), owner, 'these tests');
 });
 after(() => {
+  if (volumes) spawnSync('docker', ['volume', 'rm', ...volumes]);
   if (image) spawnSync('docker', ['image', 'rm', image]);
   if (home) rmSync(home, { recursive: true, force: true });
 });
@@ -38,7 +43,7 @@ beforeEach(() => {
   git('add', '-A'); git('commit', '-qm', 'first');
 });
 
-const run = (command, minutes = 1) => spawnSync('docker', containerArguments({ image, command, cwd: repo, copy: repo, minutes }), { encoding: 'utf8' });
+const run = (command, minutes = 1) => spawnSync('docker', containerArguments({ image, command, cwd: repo, copy: repo, home: volumes[0], minutes, owner, env: process.env }), { encoding: 'utf8' });
 
 test('has the programs of this machine', { skip }, () => {
   const { status, stdout, stderr } = run('node --version && git --version && echo ok > /tmp/x && cat /tmp/x');
@@ -48,38 +53,44 @@ test('has the programs of this machine', { skip }, () => {
 
 test('has no network, and cannot change anything but the repository', { skip }, () => {
   write({ 'a.txt': 'before' });
-  for (const command of ['curl -sS -m 5 https://example.com', 'getent hosts example.com', 'touch ~/x', 'touch .git/x', 'touch /usr/x', 'sudo -n id', 'docker ps', 'ls /var/run/docker.sock']) {
+  for (const command of ['curl -sS -m 5 https://example.com', 'getent hosts example.com', 'touch /usr/x', 'sudo -n id', 'docker ps', 'ls /var/run/docker.sock']) {
     assert.notEqual(run(command).status, 0, command);
   }
   assert.equal(run('echo after > a.txt && echo new > b.txt').status, 0);
   assert.ok(existsSync(path.join(repo, 'b.txt')));
+  const cache = `.cache-of-${path.basename(home)}`;
+  assert.equal(run(`mkdir ~/${cache} && ls -d ~/${cache} && echo >> ~/.profile`).stdout, `${homedir()}/${cache}\n`, 'tools can write to their caches in the home folder');
+  assert.ok(!existsSync(path.join(homedir(), cache)), 'but that is only a layer on top of it');
 });
 
 test('ends with the tests, or when their time is over', { skip }, () => {
   assert.equal(run('exit 3').status, 3);
+  assert.equal(run(`bash -c 'sleep 1 & echo $! > /tmp/pid'; sleep 2; ! kill -0 "$(cat /tmp/pid)"`).status, 0, 'a service that has ended is gone');
   assert.equal(run('sleep 60', 0.02).status, 124);
 });
 
 const ALL_TESTS = 'shopt -s nullglob; for file in test/*.sh; do bash "$file"; done';
 
-/** Starts a script as the workflow does. */
-function start(script, env) {
-  const output = path.join(home, 'output');
-  writeFileSync(output, '');
-  const { status, stdout } = spawnSync('node', [path.join(import.meta.dirname, '..', 'scripts', script)], {
-    cwd: repo, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: homedir(), RUNNER_TEMP: path.join(home, 'temp'), GITHUB_OUTPUT: output, TEST_COMMAND: ALL_TESTS, MINUTES: '1', ...env },
-  });
-  const result = Object.fromEntries([...readFileSync(output, 'utf8').matchAll(/^(\w+)<<(.+)\n([\s\S]*?)\n\2$/gm)].map(([, name, , value]) => [name, value]));
-  return { status, log: stdout, result };
-}
+/** What check.mjs does after the installation. */
+const JUDGE = `
+  import { judge } from '${path.join(import.meta.dirname, '..', 'scripts')}/check.mjs';
+  import { output } from '${path.join(import.meta.dirname, '..', 'scripts')}/common.mjs';
+  import { runTests } from '${path.join(import.meta.dirname, '..', 'scripts')}/try.mjs';
+  output(await judge(process.env.PATCH, process.env.TEST, (test, title, changes) => runTests(test, title, { ...changes, docker: false })));`;
 
 /** Lets "the agent" work, and checks that on what would be the next machine. */
-function check(agent, env) {
+function check(agent, command = ALL_TESTS) {
   agent();
   git('add', '-A');
   writeFileSync(path.join(home, 'fix.patch'), git('diff', '--cached', '--binary'));
   git('reset', '-q', '--hard');
-  return start('check.mjs', { PATCH: path.join(home, 'fix.patch'), ...env });
+  const output = path.join(home, 'output');
+  writeFileSync(output, '');
+  const { status, stdout, stderr } = spawnSync('node', ['--input-type=module', '--eval', JUDGE], {
+    cwd: repo, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: homedir(), RUNNER_TEMP: path.join(home, 'temp'), GITHUB_OUTPUT: output, PATCH: path.join(home, 'fix.patch'), TEST: command, MINUTES: '1' },
+  });
+  const result = Object.fromEntries([...readFileSync(output, 'utf8').matchAll(/^(\w+)<<(.+)\n([\s\S]*?)\n\2$/gm)].map(([, name, , value]) => [name, value]));
+  return { status, log: stdout + stderr, result };
 }
 
 const STAFF = { 'src/price.sh': '[ "$1" = staff ] && echo 5 || echo 10\n', 'test/staff.sh': '[ "$(bash src/price.sh staff)" = 5 ]\n' };
@@ -104,12 +115,15 @@ test('the check tells a fix from something that only looks like one', { skip }, 
   for (const [name, [files, expected, command = ALL_TESTS]] of Object.entries(cases)) {
     await context.test(name, () => {
       git('reset', '-q', '--hard');
-      const { status, log, result } = check(() => { for (const [file, text] of Object.entries(files)) { if (text === null) rmSync(path.join(repo, file)); else write({ [file]: text }); } }, { TEST_COMMAND: command });
+      const { status, log, result } = check(() => { for (const [file, text] of Object.entries(files)) { if (text === null) rmSync(path.join(repo, file)); else write({ [file]: text }); } }, command);
       assert.equal(status, 0, log);
       assert.deepEqual(result, expected);
       assert.deepEqual(readdirSync(path.join(home, 'temp')), [], 'no copy is left');
+      assert.equal(git('status', '--porcelain', '--ignored'), '', 'and nothing of the patch ever reaches the repository itself');
     });
   }
+  const labels = spawnSync('docker', ['volume', 'ls', '--format={{.Labels}}'], { encoding: 'utf8' }).stdout;
+  assert.ok(labels.includes('these tests') && !labels.includes(home), 'and no layer of the home folder is left');
 });
 
 test('no run of the tests finds what another one has left', { skip }, () => {
@@ -129,24 +143,4 @@ test('a test cannot use the scripts to write outside of its container', { skip }
   assert.match(log, /the links are there/);
   assert.ok(!existsSync(path.join(home, 'outside.txt')));
   assert.deepEqual(result, { without: 'fail', with: 'pass', old: 'pass' });
-});
-
-test('Codex only starts if the tests pass so far', { skip }, () => {
-  write({ 'test/git.sh': 'git diff-index --quiet HEAD\n', 'test/z-leaves-something.sh': 'echo new > src/left.js; echo changed > src/price.sh\n' });
-  git('add', '-A'); git('commit', '-qm', 'second');
-  const good = start('ready.mjs');
-  assert.equal(good.status, 0, good.log);
-  assert.equal(git('status', '--porcelain', '--ignored'), '', 'and they leave nothing behind that would look like the work of the agent');
-  assert.match(start('ready.mjs', { TEST_COMMAND: 'echo ::error::This is not from us' }).log, /::stop-commands::(\S+)\n::error::This is not from us\n\n::\1::\n/, 'what they print is no command for GitHub');
-
-  for (const [env, reason] of [
-    [{ TEST_COMMAND: `${ALL_TESTS}; exit 1` }, /::error::The tests fail, although nothing was changed yet\./],
-    [{ TEST_COMMAND: 'curl -sS -m 5 https://example.com' }, /::error::The tests fail/],
-    [{ TEST_COMMAND: 'sleep 60', MINUTES: '0.02' }, /::error::The tests did not end within 0\.02 minutes[^]*Raise "test-minutes"/],
-    [{ TEST_COMMAND: 'no-such-program' }, /no-such-program: command not found[^]*::error::The tests fail/],
-  ]) {
-    const { status, log } = start('ready.mjs', env);
-    assert.equal(status, 1, log);
-    assert.match(log, reason);
-  }
 });

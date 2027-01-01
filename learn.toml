@@ -1,0 +1,10 @@
+# What Codex may do in the job "learn": everything, because the machine is thrown away. It does not get the error there, and with
+# it no text from strangers.
+
+approval_policy = "never" # there is nobody to ask
+web_search = "disabled" # the files of the project know better, and a web page is text from strangers, too
+
+# Above 272,000 tokens, OpenAI charges twice as much. So it sums up what it knows before that
+model_auto_compact_token_limit = 240000
+
+project_doc_fallback_filenames = ["CLAUDE.md"] # for repositories without an AGENTS.md

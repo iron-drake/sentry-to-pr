@@ -1,4 +1,4 @@
-// Runs the scripts of the jobs "collect" and "propose" as the workflow does, against stand-ins for Sentry and GitHub.
+// Runs the scripts that need no Docker as the workflow does, against stand-ins for Sentry and GitHub.
 
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -46,20 +46,89 @@ function run(script, env, cwd = home) {
   return new Promise((resolve) => {
     execFile('node', [path.join(ROOT, 'scripts', script)], {
       cwd,
-      env: { PATH: process.env.PATH, HOME: home, GITHUB_OUTPUT: file, GITHUB_API_URL: address(), GITHUB_GRAPHQL_URL: `${address()}/graphql`, GITHUB_TOKEN: 'github', GITHUB_REPOSITORY: 'acme/shop', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '5', GITHUB_RUN_ATTEMPT: '2', RETRY_MS: '1', ...env },
+      env: { PATH: process.env.PATH, HOME: home, GITHUB_OUTPUT: file, GITHUB_API_URL: address(), GITHUB_GRAPHQL_URL: `${address()}/graphql`, GITHUB_TOKEN: 'github', GITHUB_REPOSITORY: 'acme/shop', GITHUB_SERVER_URL: 'https://github.com', GITHUB_RUN_ID: '5', GITHUB_RUN_ATTEMPT: '2', GITHUB_REF_NAME: 'main', RETRY_MS: '1', TOOL_URL: 'http://127.0.0.1:9', ...env }, // nobody answers there
     }, (error, log) => {
-      const output = Object.fromEntries([...readFileSync(file, 'utf8').matchAll(/^(\w+)<<(.+)\n([\s\S]*?)\n\2$/gm)].map(([, name, , value]) => [name, value]));
+      const output = Object.fromEntries([...readFileSync(file, 'utf8').matchAll(/^([\w-]+)<<(.+)\n([\s\S]*?)\n\2$/gm)].map(([, name, , value]) => [name, value]));
       resolve({ failed: Boolean(error), log, output });
     });
   });
 }
 
+// ---------------------------------------------------------------- the workflow
+
+const WORKFLOW = readFileSync(path.join(ROOT, '.github', 'workflows', 'fix.yml'), 'utf8');
+const job = (name) => WORKFLOW.match(new RegExp(`^  ${name}:\\n[^]*?(?=^  (?:# .*|\\w+:)\\n|(?![^]))`, 'm'))[0];
+
+test('nothing cleans up where the agent has worked', () => {
+  // None of these run git there when the job ends. actions/checkout does, and git starts what the agent has left for it
+  assert.deepEqual([...new Set([...job('fix').matchAll(/uses: ([^@\s]+)/g)].map(([, name]) => name))].sort(), ['actions/download-artifact', 'actions/upload-artifact', 'openai/codex-action']);
+});
+
+test('the job in which Codex has a network and every right never gets the error', () => {
+  const learn = job('learn');
+  assert.match(learn, /sandbox: danger-full-access/);
+  assert.match(learn, /^    needs: collect$/m);
+  assert.ok(!/brief|outputs\.id\b|sentry-token/.test(learn), learn); // what is in "tools", a test below looks at
+  assert.ok(!/danger-full-access|unsafe/.test(job('fix')), 'and where it has the error, it has neither');
+});
+
+test('if Codex could not even begin to learn, the run ends there, and it can be repeated from there', () => {
+  assert.match(job('fix'), /if: \${{ !cancelled\(\) && !failure\(\) && needs\.collect\.outputs\.go == 'true' }}/);
+  for (const name of ['learn', 'fix']) assert.match(job(name), /paid == 'false'\)?\n[^]*?name: sentry-free\n/, `${name} leaves a note that this has cost nothing`);
+});
+
+test('the prompts name the same limits as the workflow', () => {
+  for (const [name, prompt, sentence] of [['learn', 'learn.md', 'You have %s minutes'], ['fix', 'prompt.md', 'After %s minutes you are stopped']]) {
+    const [, minutes] = job(name).match(new RegExp(`timeout-minutes: (\\d+) # also in ${prompt}`));
+    assert.ok(readFileSync(path.join(ROOT, prompt), 'utf8').includes(sentence.replace('%s', minutes)), prompt);
+  }
+});
+
+test('right before Codex starts, it learns about the tests, and the work of the setup is not its own', async (context) => {
+  const [repo, temp] = ['repo', 'temp'].map((name) => path.join(home, name));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  for (const folder of [repo, temp, path.join(temp, 'brief'), path.join(temp, 'learned')]) mkdirSync(folder);
+  git('init', '-q');
+  writeFileSync(path.join(repo, 'by the setup'), 'x\n');
+  writeFileSync(path.join(temp, 'learned', 'test.sh'), 'docker compose up --wait # $& $1\nnpm test\n');
+  let patch = ''; // what tool.mjs answers
+  const tool = http.createServer((_, response) => response.end(patch));
+  await new Promise((resolve) => tool.listen(0, '127.0.0.1', resolve));
+  context.after(() => tool.close());
+  const before = (tests) => {
+    rmSync(path.join(temp, 'agent'), { recursive: true, force: true });
+    writeFileSync(path.join(temp, 'brief', 'prompt.md'), readFileSync(path.join(ROOT, 'prompt.md')));
+    return run('before.mjs', { RUNNER_TEMP: temp, SCRIPTS: path.join(temp, 'learned'), TESTS: tests, TOOL_URL: `http://127.0.0.1:${tool.address().port}` }, repo);
+  };
+  const prompt = () => readFileSync(path.join(temp, 'brief', 'prompt.md'), 'utf8');
+
+  const { failed, log, output } = await before('pass');
+  assert.ok(!failed, log);
+  assert.equal(git('ls-tree', '--name-only', output.tree), 'by the setup');
+  assert.equal(readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8'), readFileSync(path.join(ROOT, 'codex.toml'), 'utf8'));
+  assert.ok(existsSync(path.join(temp, 'agent')), 'its own folder for temporary files');
+  assert.match(prompt(), /Without a command, it runs all of them[^]*the old versions of tests that you have changed/);
+  assert.ok(prompt().includes('~~~~~~~~bash\ndocker compose up --wait # $& $1\nnpm test\n~~~~~~~~'), 'the script, letter by letter');
+  assert.ok(!(await before('builds')).failed);
+  assert.match(prompt(), /Without a command, it runs all of them/, 'also if it only builds');
+  for (const result of ['none', 'fail', 'setup', 'blind', '']) {
+    assert.ok(!(await before(result)).failed);
+    assert.match(prompt(), /The tests of this project do not run here at the moment/, result);
+    assert.ok(!prompt().includes('npm test') && !/{{(?!report)/.test(prompt()), result);
+  }
+
+  patch = 'diff --git a/old file.cs b/old file.cs\nindex 1..2 100644\n';
+  const second = await before('pass');
+  assert.ok(second.failed && !second.output.tree);
+  assert.match(second.log, /changed that nobody has touched: old file\.cs\. So no patch could be made, and Codex was not started/);
+});
+
 // ---------------------------------------------------------------- collect
 
 const HOUR = 3_600_000;
 const ago = (hours) => new Date(Date.now() - hours * HOUR).toISOString();
-/** `run` and `repo`: which run has left it, and whether that came from a fork */
-const artifact = (name, { run = 4, repo = 1, ...more } = {}) => ({ name, created_at: ago(1), workflow_run: { id: run, head_repository_id: repo }, ...more });
+/** `run`, `repo` and `branch`: which run has left it, and whether that came from a fork or another branch. Run 6 was another workflow */
+const artifact = (name, { run = 4, repo = 1, branch = 'main', ...more } = {}) => ({ name, created_at: ago(1), workflow_run: { id: run, head_repository_id: repo, head_branch: branch }, ...more });
 const pullOf = (ref, more) => ({ head: { ref, repo: { id: 1 } }, base: { repo: { id: 1 } }, ...more });
 /** GitHub gives out lists in pages. One entry is missing on the first one, which happens there, too. */
 const paged = (entries, query) => {
@@ -74,10 +143,17 @@ function world({ issues = { 42: [{}, {}] }, artifacts = [], pulls = [], ...more 
   for (const [id, [about, happened]] of Object.entries(issues)) {
     known[`GET /api/0/organizations/acme/issues/${id}/`] = [200, { ...issue, id, shortId: id === '42' ? 'SHOP-1A' : `SHOP-${id}`, ...about }];
     if (happened) known[`GET /api/0/organizations/acme/issues/${id}/events/recommended/`] = [200, { ...event, ...happened }];
+    known[`GET /api/0/organizations/acme/issues/${id}/tags/environment/`] = [200, { key: 'environment', topValues: [{ value: about.environment ?? 'production', count: 3 }] }];
   }
   return {
     ...known,
-    'GET /api/0/organizations/acme/issues/': [200, Object.keys(issues).sort((a, b) => b - a).map((id) => ({ id, shortId: `SHOP-${id}` }))],
+    ...Object.fromEntries([4, 5, 6].map((run) => [`GET /repos/acme/shop/actions/runs/${run}`, [200, { id: run, workflow_id: run === 6 ? 99 : 1 }]])),
+    'GET /api/0/organizations/acme/issues/': (_, query) => {
+      const [names, without] = [query.getAll('environment'), query.get('query').match(/^!project:(.+)$/)?.[1]];
+      const found = Object.entries(issues).filter(([, [about]]) => !names.length || names.includes(about.environment ?? 'production')).sort(([a], [b]) => b - a);
+      if (names.length && !found.length) return [404, { detail: 'The requested resource does not exist' }];
+      return [200, found.map(([id, [about]]) => ({ id, shortId: `SHOP-${id}`, project: { slug: about.in ?? 'storefront' } })).filter(({ project }) => project.slug !== without).slice(0, 100)];
+    },
     'GET /repos/acme/shop': [200, { id: 1, private: true, default_branch: 'main', owner: { login: 'acme' } }],
     'GET /repos/acme/shop/commits/main': [200, { sha: 'abc123' }],
     'GET /repos/acme/shop/git/trees/abc123': [200, { truncated: false, tree: [{ type: 'blob', path: 'src/cart.js' }, { type: 'tree', path: 'src' }] }],
@@ -90,26 +166,76 @@ function world({ issues = { 42: [{}, {}] }, artifacts = [], pulls = [], ...more 
     ...more,
   };
 }
-const collect = (env) => run('collect.mjs', { ISSUE: '42', SENTRY_URL: address(), SENTRY_ORG: 'acme', SENTRY_TOKEN: 'sentry', TEST_COMMAND: 'npm test', PER_DAY: '10', OUT: path.join(home, 'brief'), ...env });
+/** As Sentry makes the token of a service account. */
+const tokenOf = (org) => `sntrym_${Buffer.from(JSON.stringify({ iat: 1, url: 'https://sentry.io', region_url: address(), org })).toString('base64')}_${'x'.repeat(43)}`;
+const collect = (env) => run('collect.mjs', { ISSUE: '42', SENTRY_TOKEN: tokenOf('acme'), SEARCH: 'is:unresolved', PER_DAY: '10', OUT: home, ...env });
+const searches = () => calls.filter(({ name }) => name === 'GET /api/0/organizations/acme/issues/').map(({ url }) => new URL(url, 'http://sentry').searchParams);
 const crash = (type, value, file = '/srv/src/cart.js') => ({ entries: [{ type: 'exception', data: { values: [{ type, value, stacktrace: { frames: [{ filename: file, absPath: file, lineNo: 1, function: 'f', inApp: true }] } }] } }] });
 
 test('collect writes everything that the other jobs need', async () => {
-  answers = world();
+  answers = world({ issues: { 42: [{ project: { slug: 'shop;front', platform: 'javascript-nextjs' } }, {}] } });
   const { failed, output, log } = await collect();
   assert.equal(failed, false, log);
-  assert.deepEqual({ ...output, red: '' }, { go: 'true', id: '42', sha: 'abc123', red: '' });
-  for (const name of ['prompt.md', 'issue.json', 'answer.schema.json', 'codex.toml', 'scripts/ready.mjs', 'scripts/pack.mjs', 'scripts/check.mjs', 'scripts/propose.mjs', 'scripts/common.mjs']) assert.ok(existsSync(path.join(home, 'brief', name)), name);
-  const prompt = readFileSync(path.join(home, 'brief', 'prompt.md'), 'utf8');
-  assert.match(prompt, /Run the tests with `unset \$\(compgen -e \| grep -i proxy\); npm test`\. They have to pass/);
+  const { key, ...others } = output;
+  assert.match(key, /^[0-9a-f]{16}$/);
+  assert.deepEqual(others, { go: 'true', id: '42', sha: 'abc123', learn: 'true', scripts: '', 'scripts-run': '' });
+  const [tools, brief] = ['tools', 'brief'].map((name) => path.join(home, name));
+  for (const name of ['answer.schema.json', 'codex.toml', 'learn.md', 'learn.toml', ...['learn', 'try', 'tool', 'box', 'docker', 'before', 'pack', 'check', 'propose', 'common'].map((script) => `scripts/${script}.mjs`)]) assert.ok(existsSync(path.join(tools, name)), name);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(tools, 'project.json'), 'utf8')), { name: 'shopfront', platform: 'javascript-nextjs' });
+  const prompt = readFileSync(path.join(brief, 'prompt.md'), 'utf8');
   assert.match(prompt, /"file": "src\/cart\.js"/);
-  assert.match(prompt, /the tests as they are now run against your fix, too/);
-  assert.ok(!prompt.includes('{{'));
-  await collect({ TEST_COMMAND: '' });
-  assert.match(readFileSync(path.join(home, 'brief', 'prompt.md'), 'utf8'), /There is no command for tests here(?![^]*run against your fix)/);
-  assert.deepEqual(JSON.parse(readFileSync(path.join(home, 'brief', 'issue.json'), 'utf8')), { id: '42', shortId: 'SHOP-1A', url: issue.permalink, count: '14', userCount: 9, firstSeen: issue.firstSeen, branch: 'sentry-to-pr/shop-1a', base: 'main' });
-  assert.deepEqual([...new Set(calls.filter(({ name }) => name.includes('/api/0/')).map(({ token }) => token))], ['Bearer sentry']);
+  assert.match(prompt, /x is undefined/);
+  // Strangers can choose both, so they are in no other file, above all not in "tools"
+  for (const text of ['x is undefined', 'src/cart.js']) assert.deepEqual(execFileSync('grep', ['-rl', text, home], { encoding: 'utf8' }).trim().split('\n'), [path.join(brief, 'prompt.md')], text);
+  assert.deepEqual(JSON.parse(readFileSync(path.join(brief, 'issue.json'), 'utf8')), { id: '42', shortId: 'SHOP-1A', url: issue.permalink, count: '14', userCount: 9, firstSeen: issue.firstSeen, branch: 'sentry-to-pr/shop-1a', base: 'main' });
+  assert.deepEqual([...new Set(calls.filter(({ name }) => name.includes('/api/0/')).map(({ token }) => token))], [`Bearer ${tokenOf('acme')}`]);
   assert.deepEqual([...new Set(calls.filter(({ name }) => name.includes('/repos/')).map(({ token }) => token))], ['Bearer github'], 'each side only gets its own token');
   assert.ok(calls.every(({ name }) => name.startsWith('GET ')), 'and nothing is changed');
+});
+
+test('collect reads the organization and its place from the token, unless somebody says it', async () => {
+  answers = world();
+  assert.equal((await collect({ SENTRY_TOKEN: 'another kind of token', SENTRY_ORG: 'acme', SENTRY_URL: `${address()}/` })).output.go, 'true');
+  assert.equal((await collect({ SENTRY_TOKEN: tokenOf('the-old-name'), SENTRY_ORG: 'acme' })).output.go, 'true');
+  const { failed, log } = await collect({ SENTRY_TOKEN: 'another kind of token' });
+  assert.ok(failed && /does not say to which organization it belongs\. Use the token of a service account in Sentry, or set "sentry-org"/.test(log), log);
+});
+
+test('collect knows from earlier runs how the tests run', async (context) => {
+  const tree = (...files) => ({ 'GET /repos/acme/shop/git/trees/abc123': [200, { truncated: false, tree: ['src/cart.js', ...files].map((file) => ({ type: 'blob', path: file, sha: file })) }] });
+  const keyWith = async (more) => { answers = world(more); return (await collect()).output.key; };
+  const key = await keyWith({});
+  assert.equal(await keyWith(tree('README.md', 'docs/AGENTS.md.txt', 'web/AGENTS.md', 'tsconfig.json')), key);
+  const others = [await keyWith(tree('AGENTS.md')), await keyWith(tree('CLAUDE.md')), await keyWith(tree('test/cart.test.js')), await keyWith({ issues: { 42: [{ project: { slug: 'billing' } }, {}] } })];
+  assert.equal(new Set([key, ...others]).size, 5, 'somebody has explained something, or there are tests for the first time, or it is another application');
+
+  const scripts = (hour, more) => artifact(`sentry-scripts-${key}`, { id: 900 + hour, created_at: ago(hour), ...more });
+  const failed = (hour, more) => artifact(`sentry-scripts-failed-${key}`, { created_at: ago(hour), ...more });
+  const onBranch = (all) => all.map((one) => ({ ...one, workflow_run: { ...one.workflow_run, head_branch: 'try-it' } }));
+  const learned = (...hours) => hours.map((hour, index) => artifact(`sentry-learn-${key}`, { run: 50 + index, created_at: ago(hour) }));
+  const cases = {
+    'they have worked': [[scripts(5)], false, '905'],
+    'there are several': [[scripts(5), scripts(2), scripts(9)], false, '902'],
+    'they have failed since': [[scripts(5), failed(4)], true, '905'],
+    'they were repaired after that': [[scripts(5), failed(4), scripts(3)], false, '903'],
+    'there is nothing': [[], true, ''],
+    'Codex has tried it three times within a week': [[scripts(5), failed(4), ...learned(150, 100, 5)], false, '905'],
+    'somebody has tried it on another branch': [onBranch(learned(150, 100, 5)), true, ''],
+    'this run is on that branch, too': [onBranch([scripts(5), failed(4), ...learned(150, 100, 5)]), false, '905', { GITHUB_REF_NAME: 'try-it' }],
+    'the first of three times is more than a week ago': [learned(170, 100, 5), true, ''],
+    'one of three times has cost nothing': [[...learned(150, 100, 5), artifact('sentry-free', { run: 51, created_at: ago(99) })], true, ''],
+    'they have expired': [[scripts(5, { expired: true })], true, ''],
+    'another workflow has left them, for example the tests of a new package': [[scripts(5), scripts(2, { run: 6 })], false, '905'],
+    'they come from another branch': [[scripts(5, { branch: 'dependabot/npm/left-pad-2' })], true, ''],
+    'they come from a fork': [[scripts(5, { repo: 2 })], true, ''],
+  };
+  for (const [name, [artifacts, learn, id, env]] of Object.entries(cases)) {
+    await context.test(name, async () => {
+      answers = world({ artifacts });
+      const { output, log } = await collect(env);
+      assert.deepEqual([output.key, output.learn, output.scripts, output['scripts-run']], [key, String(learn), id, id && '4'], log);
+    });
+  }
 });
 
 test('collect stops without an error when there is nothing to do', async (context) => {
@@ -155,9 +281,61 @@ test('collect looks for the next issue itself, and passes over those that are no
   const { failed, output, log } = await collect({ ISSUE: '', SENTRY_PROJECT: 'storefront', SENTRY_ENVIRONMENT: 'production', SEARCH: 'is:unresolved age:-7d' });
   assert.equal(failed, false, log);
   assert.equal(output.id, '50', 'the first one that is left');
-  const query = new URL(calls.find(({ name }) => name === 'GET /api/0/organizations/acme/issues/').url, 'http://sentry').searchParams;
-  assert.deepEqual(Object.fromEntries(query), { project: 'storefront', environment: 'production', query: 'is:unresolved age:-7d', sort: 'user', limit: '100' });
+  assert.deepEqual(searches().map((query) => Object.fromEntries(query)), [{ project: 'storefront', environment: 'production', query: 'is:unresolved age:-7d', sort: 'user', limit: '100' }]);
   assert.ok(!calls.some(({ name }) => /issues\/(?:90|42)\//.test(name)), 'it does not read what it does not need');
+});
+
+test('collect passes over what does not come from the real thing, whatever that is called', async () => {
+  const from = (environment) => [{ environment }, { tags: [{ key: 'environment', value: environment }] }];
+  const issues = { 42: from('eu-west'), 50: from('staging-2'), 51: from('Development'), 52: from('vercel-preview'), 53: from('localhost') };
+  answers = world({ issues });
+  const { output, log } = await collect({ ISSUE: '' });
+  assert.equal(output.id, '42', log);
+  assert.deepEqual(searches().at(-1).getAll('environment'), [], 'it asks for all of them');
+  assert.equal((await collect({ ISSUE: '', SENTRY_ENVIRONMENT: 'staging-2' })).output.id, '50', 'somebody has named it');
+  assert.deepEqual(searches().at(-1).getAll('environment'), ['staging-2']);
+  assert.equal((await collect({ ISSUE: '51' })).output.id, '51', 'somebody has asked for this one');
+});
+
+test('collect takes an example from the real thing if an error also happens in staging', async () => {
+  const from = (environment) => ({ ...event, tags: [{ key: 'environment', value: environment }] });
+  const place = 'GET /api/0/organizations/acme/issues/42/';
+  answers = world({
+    [`${place}events/recommended/`]: (_, query) => [200, from(query.get('environment') ?? 'staging')],
+    [`${place}tags/environment/`]: [200, { topValues: [{ value: 'staging', count: 900 }, { value: '', count: 5 }, { value: 'eu-west', count: 2 }] }],
+  });
+  assert.equal((await collect({ ISSUE: '' })).output.id, '42');
+  assert.match(readFileSync(path.join(home, 'brief', 'prompt.md'), 'utf8'), /"environment": "eu-west"/);
+  calls = [];
+  assert.equal((await collect()).output.id, '42');
+  assert.ok(!calls.some(({ url }) => url.includes('tags/')), 'if somebody has asked for it, any example will do');
+});
+
+test('collect does not guess which of several projects belongs to the repository', async (context) => {
+  const busy = Object.fromEntries(Array.from({ length: 120 }, (_, index) => [1000 + index, [{ in: 'website' }, {}]]));
+  const cases = {
+    'two of them': [{ 42: [{}, {}], 50: [{ in: 'website' }, {}] }, 'website and storefront'],
+    'one that is hidden behind many errors of the other': [{ 42: [{}, {}], ...busy }, 'website and storefront'],
+  };
+  for (const [name, [issues, both]] of Object.entries(cases)) {
+    await context.test(name, async () => {
+      calls = [];
+      answers = world({ issues });
+      const { failed, log } = await collect({ ISSUE: '' });
+      assert.ok(failed && log.includes(`can see several projects in Sentry, among them ${both}. Give it access only to the one of this repository, or name that in "sentry-project"`), log);
+      assert.ok(!calls.some(({ name: call }) => /issues\/\d/.test(call)));
+    });
+  }
+});
+
+test('collect works with several projects if somebody names them, and in every plan of Sentry with one', async () => {
+  answers = world({ issues: { 42: [{}, {}], 50: [{ in: 'website' }, {}] } });
+  assert.equal((await collect({ ISSUE: '', SENTRY_PROJECT: 'website storefront' })).output.go, 'true');
+  assert.deepEqual(searches().at(-1).getAll('project'), ['website', 'storefront']);
+  assert.equal((await collect()).output.go, 'true', 'somebody has asked for this one');
+  const list = world({ issues: { 42: [{}, {}] } })['GET /api/0/organizations/acme/issues/'];
+  answers = world({ 'GET /api/0/organizations/acme/issues/': (body, query) => (query.get('query').includes('!') ? [400, { detail: 'You do not have access to this' }] : list(body, query)) });
+  assert.equal((await collect({ ISSUE: '' })).output.go, 'true', 'not every plan can search like that');
 });
 
 test('collect ends quietly when it finds nothing', async () => {
@@ -166,10 +344,9 @@ test('collect ends quietly when it finds nothing', async () => {
   assert.deepEqual([result.failed, result.output], [false, { go: 'false' }]);
   assert.match(result.log, /SHOP-60: This looks like an outage/);
   answers = world({ issues: {} });
-  result = await collect(alone);
+  result = await collect({ ISSUE: '' });
   assert.deepEqual([result.failed, result.output], [false, { go: 'false' }]);
-  assert.match(result.log, /no issue that fits the search\. Project: storefront, environment: all\./);
-  assert.ok((await collect({ ISSUE: '' })).failed, 'without a project there is nothing to search');
+  assert.match(result.log, /no issue that fits the search\. Project: all, environment: all\./);
 });
 
 test('collect stops at both limits, also in a busy repository', async (context) => {
@@ -206,52 +383,23 @@ const alone = { ISSUE: '', SENTRY_PROJECT: 'storefront', SEARCH: 'is:unresolved'
 test('collect lets the others pass when Codex cannot begin with one issue', async () => {
   const starts = (hours) => hours.flatMap((hour, index) => [artifact('sentry-90', { run: 30 + index, created_at: ago(hour) }), artifact('sentry-free', { run: 30 + index, created_at: ago(hour - 0.1) })]);
   const issues = { 42: [{}, {}], 90: [{}, {}] };
-  answers = world({ issues, artifacts: starts([3, 2, 1]) });
+  answers = world({ issues, artifacts: starts([1]) });
   assert.equal((await collect(alone)).output.id, '42');
   assert.equal((await collect({ ISSUE: '90' })).output.id, '90', 'but somebody can still start it');
-  answers = world({ issues, artifacts: starts([30, 2, 1]) });
+  answers = world({ issues, artifacts: starts([30]) });
   assert.equal((await collect(alone)).output.id, '90', 'and the next day it gets its turn again');
 });
 
-test('collect does not try again and again to get tests to pass that fail by themselves', async (context) => {
-  const shop = { SENTRY_PROJECT: 'storefront', SETUP: 'npm ci' };
-  answers = world();
-  const nameFor = async (env) => (await collect({ ...shop, ...env })).output.red;
-  const red = await nameFor({});
-  assert.match(red, /^sentry-red-[0-9a-f]{16}$/);
-  assert.equal(await nameFor({}), red);
-  for (const other of [{ SENTRY_PROJECT: 'billing' }, { SETUP: 'npm ci --prefix web' }, { TEST_COMMAND: 'npm run unit' }, { MINUTES: '30' }]) assert.notEqual(await nameFor(other), red, 'says nothing about this one');
-  answers = world({ 'GET /repos/acme/shop/commits/main': [200, { sha: 'def456' }], 'GET /repos/acme/shop/git/trees/def456': [200, { truncated: false, tree: [{ type: 'blob', path: 'src/cart.js' }] }] });
-  assert.notEqual(await nameFor({}), red, 'another commit, another chance');
-
-  const failed = (hours, more) => hours.map((hour, index) => artifact(red, { run: 50 + index, created_at: ago(hour), ...more }));
-  const cases = {
-    'three times within a day': [failed([3, 2, 1]), false],
-    'only twice': [failed([2, 1]), true],
-    'the next day': [failed([30, 2, 1]), true],
-    'one of them is this run, started again': [[...failed([3, 2]), artifact(red, { run: 5 })], true],
-    'a fork claims it': [failed([3, 2, 1], { repo: 2 }), true],
-  };
-  for (const [name, [artifacts, go]] of Object.entries(cases)) {
-    await context.test(name, async () => {
-      answers = world({ artifacts });
-      calls = [];
-      const quiet = await collect({ ...alone, ...shop });
-      assert.deepEqual([quiet.failed, quiet.output.go], [false, String(go)], quiet.log);
-      assert.equal(/failed three times within 24 hours/.test(quiet.log), !go);
-      assert.equal(calls.some(({ name: call }) => call.includes('/api/0/')), go, 'Sentry is not even asked');
-      const asked = await collect(shop);
-      assert.deepEqual([asked.failed, asked.output.go], [!go, String(go)], 'the relay can start many at once, so this holds for them, too');
-      assert.equal((await collect({ ...shop, FORCE: 'true' })).output.go, 'true', 'but a person can insist');
-    });
-  }
-});
-
-test('collect does not accept more minutes than the jobs have', async () => {
-  answers = world();
-  assert.equal((await collect({ MINUTES: '50' })).failed, false);
-  const { failed, log } = await collect({ MINUTES: '51' });
-  assert.ok(failed && /"test-minutes" can be 50 at most/.test(log));
+test('the schedule pauses when Codex cannot begin at all', async () => {
+  const free = (...hours) => hours.map((hour, index) => artifact('sentry-free', { run: 30 + index, created_at: ago(hour) }));
+  answers = world({ artifacts: free(20, 2, 1) });
+  const { failed, output, log } = await collect(alone);
+  assert.deepEqual([failed, output], [false, { go: 'false' }]);
+  assert.match(log, /Three times within 24 hours, Codex could not begin/);
+  assert.ok(!calls.some(({ name }) => name.includes('/api/0/')), 'and Sentry is not even asked');
+  assert.equal((await collect()).output.go, 'true', 'but a person can still start it');
+  answers = world({ artifacts: free(25, 2, 1) });
+  assert.equal((await collect(alone)).output.go, 'true', 'and the next day it goes on');
 });
 
 test('collect goes on when one issue is odd, but not for long', async (context) => {
@@ -310,13 +458,13 @@ test('collect says no in a public repository, unless that is wanted', async () =
 });
 
 test('collect explains what is wrong with the token', async () => {
-  for (const [status, hint] of [[401, /does not know this token/], [403, /Issue & Event: Read/], [404, /de\.sentry\.io/]]) {
+  for (const [status, hint] of [[401, /does not know this token/], [403, /Issue & Event: Read/], [404, /in "acme"\. Is the number of the issue right/]]) {
     answers = world({ 'GET /api/0/organizations/acme/issues/42/': [status, { detail: 'no' }] });
     const { failed, log } = await collect();
     assert.ok(failed && hint.test(log) && log.startsWith('::error::'), log);
   }
-  answers = world({ 'GET /api/0/organizations/acme/issues/': [404, { detail: 'no' }] });
-  assert.match((await collect({ ISSUE: '', SENTRY_PROJECT: 'storefront' })).log, /Is the "sentry-environment" right/);
+  answers = world();
+  assert.match((await collect({ ...alone, SENTRY_ENVIRONMENT: 'prodution' })).log, /Is the "sentry-environment" right/);
 });
 
 test('collect waits when Sentry is busy', async () => {
@@ -328,20 +476,26 @@ test('collect waits when Sentry is busy', async () => {
 
 // ---------------------------------------------------------------- pack
 
-test('pack knows whether an attempt has cost something', async () => {
+test('pack knows whether an attempt has cost something, and fetches the patch', async (context) => {
   const codex = path.join(home, 'codex');
-  execFileSync('git', ['init', '-q', home]);
-  const before = execFileSync('git', ['write-tree'], { cwd: home, encoding: 'utf8' }).trim();
-  const pack = (env) => run('pack.mjs', { BEFORE: before, CODEX_HOME: codex, MODEL: 'gpt-6.2-sol', OUT: path.join(home, 'work'), ...env });
-  assert.equal((await pack({ CODEX: 'failure' })).output.paid, 'false', 'the key had reached its limit');
-  assert.equal((await pack({ CODEX: 'success', ANSWER: '{}' })).output.paid, 'true');
+  let answer = [200, '']; // of tool.mjs
+  const asked = [];
+  const tool = http.createServer(({ url }, response) => { asked.push(url); response.writeHead(answer[0]).end(answer[1]); });
+  await new Promise((resolve) => tool.listen(0, '127.0.0.1', resolve));
+  context.after(() => tool.close());
+  const pack = (env) => run('pack.mjs', { BEFORE: 'abc', CODEX_HOME: codex, MODEL: 'gpt-6.2-sol', OUT: path.join(home, 'work'), TOOL_URL: `http://127.0.0.1:${tool.address().port}`, ...env });
+  assert.deepEqual((await pack({ CODEX: 'failure' })).output, { paid: 'false', changed: 'false' }, 'the key had reached its limit');
+  answer = [200, Buffer.from([0x2b, 0xe4, 0x0a])]; // not UTF-8
+  assert.deepEqual((await pack({ CODEX: 'success', ANSWER: '{}' })).output, { paid: 'true', changed: 'true' });
+  assert.deepEqual([...readFileSync(path.join(home, 'work', 'fix.patch'))], [0x2b, 0xe4, 0x0a], 'byte for byte');
+  assert.deepEqual([...new Set(asked)], ['/last-patch/abc'], 'so the tool knows that Codex has ended');
   mkdirSync(path.join(codex, 'sessions'), { recursive: true });
   writeFileSync(path.join(codex, 'sessions', 'a.jsonl'), JSON.stringify({ payload: { type: 'token_count', info: { total_token_usage: { input_tokens: 5000, output_tokens: 10 } } } }));
   assert.equal((await pack({ CODEX: 'failure' })).output.paid, 'true', 'it took too long, or broke off');
-  execFileSync('git', ['init', '-q', path.join(home, 'left-by-a-test')]);
+  answer = [500, 'git cannot add a repository without a commit'];
   const { failed, output, log } = await pack({ CODEX: 'success', ANSWER: '{}' });
-  assert.ok(failed && /could not be read/.test(log), 'git cannot add a repository without a commit');
-  assert.equal(output.paid, 'true', 'but it is known that this was paid');
+  assert.ok(failed && /could not be read: git cannot add a repository/.test(log), log);
+  assert.deepEqual(output, { paid: 'true' }, 'but it is known that this was paid');
 });
 
 // ---------------------------------------------------------------- propose
@@ -354,8 +508,8 @@ const accepting = () => ({
   'DELETE /repos/acme/shop/git/refs/heads/sentry-to-pr/shop-1a': [204],
 });
 
-/** `change`: what the agent did in the repository. */
-function propose({ answer = good, tests = false, change = (repo) => writeFileSync(path.join(repo, 'src/cart.js'), 'fixed\n'), ...env } = {}) {
+/** `change`: what the agent did in the repository. `learned`: what the job "learn" has left. */
+function propose({ answer = good, tests = false, learned = {}, change = (repo) => writeFileSync(path.join(repo, 'src/cart.js'), 'fixed\n'), ...env } = {}) {
   const repo = path.join(home, 'repo');
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: repo });
   mkdirSync(path.join(repo, 'src'), { recursive: true });
@@ -372,7 +526,10 @@ function propose({ answer = good, tests = false, change = (repo) => writeFileSyn
   writeFileSync(path.join(work, 'answer.json'), typeof answer === 'string' ? answer : JSON.stringify(answer));
   writeFileSync(path.join(work, 'usage.json'), JSON.stringify({ model: 'gpt-6.2-sol', tokens: { input: 400000, cached: 300000, written: 0, output: 10000 } }));
   writeFileSync(path.join(brief, 'issue.json'), JSON.stringify({ id: '42', shortId: 'SHOP-1A', url: issue.permalink, count: '14', userCount: 9, firstSeen: issue.firstSeen, branch: 'sentry-to-pr/shop-1a', base: 'main' }));
-  return run('propose.mjs', { BRIEF: brief, WORK: work, CHECK: 'success', WITHOUT: 'fail', WITH: 'pass', OLD: 'pass', ...env }, repo);
+  const scripts = path.join(home, 'learned');
+  mkdirSync(scripts, { recursive: true });
+  for (const [name, text] of Object.entries({ 'setup.sh': 'npm ci\n', 'test.sh': 'bash run.sh\n', 'note.txt': 'The tests in `e2e` need a browser.', ...learned })) writeFileSync(path.join(scripts, name), text);
+  return run('propose.mjs', { BRIEF: brief, WORK: work, SCRIPTS: scripts, TESTS: 'pass', WITHOUT: 'fail', WITH: 'pass', OLD: 'pass', ...env }, repo);
 }
 const body = (name) => calls.find((call) => call.name === name)?.body;
 
@@ -400,6 +557,8 @@ test('propose writes nothing when there is a reason against it', async (context)
     'a forbidden file': [{ change: (repo) => writeFileSync(path.join(repo, 'package.json'), '{}') }, /only people may change: `package\.json`/],
     'a result that got lost': [{ WITHOUT: '', WITH: '', OLD: '' }, /their result got lost/],
     'only the result of the old tests got lost': [{ OLD: '' }, /their result got lost/],
+    'whether there are tests got lost': [{ TESTS: '', WITHOUT: '', WITH: '', OLD: '' }, /their result got lost/],
+    'it cannot be built any more': [{ TESTS: 'builds', WITHOUT: 'none', WITH: 'fail', OLD: 'none' }, /do not pass/],
     'a test that is gone': [{ tests: true, change: (repo) => { writeFileSync(path.join(repo, 'src/cart.js'), 'fixed\n'); rmSync(path.join(repo, 'test/cart.test.js')); } }, /deletes tests, or files that belong to them: `test\/cart\.test\.js`/],
     'a copy of this project': [{ COPIED: 'true', change: (repo) => writeFileSync(path.join(repo, 'codex.toml'), 'x') }, /only people may change: `codex\.toml`/],
     'the scripts in a copy of this project': [{ COPIED: 'true', change: (repo) => { mkdirSync(path.join(repo, 'scripts')); writeFileSync(path.join(repo, 'scripts/propose.mjs'), 'x'); } }, /only people may change: `scripts\/propose\.mjs`/],
@@ -485,16 +644,32 @@ test('propose explains why GitHub does not allow an older commit', async () => {
   assert.match(log, /changed a workflow file.*Start it again with "force".*Resource not accessible/);
 });
 
-test('propose says so when there is no command for tests', async () => {
-  answers = accepting();
-  await propose({ CHECK: 'skipped', WITHOUT: '', WITH: '', OLD: '' });
-  assert.match(body('POST /repos/acme/shop/pulls').body, /Nothing was tested/);
+test('propose says so when nothing was tested, and how Codex runs the tests', async (context) => {
+  const skipped = { WITHOUT: '', WITH: '', OLD: '' };
+  const cases = {
+    'there are tests': [{}, /and pass with them[^]*<details><summary>How Codex installs and tests this project<\/summary>\n\nThe tests in `e2e` need a browser\.\n\nIt runs this on a new machine:\n\n~~~~~~~~bash\nnpm ci\n~~~~~~~~\n\nAnd this without a network:\n\n~~~~~~~~bash\nbash run\.sh\n~~~~~~~~\n\nIf something is wrong, write into the `AGENTS\.md` or `CLAUDE\.md` in the root folder how it has to be/],
+    'there are none': [{ TESTS: 'none', learned: { 'test.sh': '' }, ...skipped }, /Nothing was tested\.\*\* Codex has found no tests in this project, or not how they run\.[^]*npm ci\n~~~~~~~~\n\nIf something is wrong/],
+    'they have failed before': [{ TESTS: 'fail', ...skipped }, /Nothing was tested\.\*\* The tests did not work here, although nothing was changed yet\.[^]*bash run\.sh/],
+    'nobody would notice if they failed': [{ TESTS: 'blind', ...skipped }, /Nothing was tested/],
+    'it can only be built': [{ TESTS: 'builds', WITHOUT: 'none', WITH: 'pass', OLD: 'none' }, /^(?![^]*tests pass)[^]*can still be built with this change\. But `test\.sh` uses \*\*no file of the tests\*\*/],
+    'Codex has not found out anything': [{ TESTS: 'none', learned: { 'setup.sh': '', 'test.sh': '', 'note.txt': '' }, ...skipped }, /^(?![^]*<details>)[^]*Nothing was tested/],
+  };
+  for (const [name, [options, expected]] of Object.entries(cases)) {
+    await context.test(name, async () => {
+      calls = [];
+      answers = accepting();
+      for (const folder of ['repo', 'brief', 'work', 'learned']) rmSync(path.join(home, folder), { recursive: true, force: true });
+      const { output, log } = await propose(options);
+      assert.ok(output.url, log);
+      assert.match(body('POST /repos/acme/shop/pulls').body, expected);
+    });
+  }
 });
 
 test('propose warns when the old tests do not pass any more', async () => {
   answers = accepting();
   const change = (repo) => { for (const name of ['src/cart.js', 'test/cart.test.js', 'run.sh']) writeFileSync(path.join(repo, name), 'changed\n'); };
-  const { output, log } = await propose({ tests: true, change, OLD: 'fail', TEST_COMMAND: 'bash run.sh' });
+  const { output, log } = await propose({ tests: true, change, OLD: 'fail' });
   assert.ok(output.url, log);
   const text = body('POST /repos/acme/shop/pulls').body;
   assert.match(text, /The tests \*\*fail without the changes to `src\/cart\.js` \(\+1 −1\), and pass with them\*\*/);

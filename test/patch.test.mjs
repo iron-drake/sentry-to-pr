@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
-import { apply, containerArguments, copyTo, isTest, sortOut, takeBack } from '../scripts/check.mjs';
+import { containerArguments, copyTo, FILES } from '../scripts/box.mjs';
+import { filesOf, isTest, patched, sortOut } from '../scripts/check.mjs';
 import { patchSince, tokensUsed } from '../scripts/pack.mjs';
 import { changesIn, contentOf } from '../scripts/propose.mjs';
 import { objection } from '../scripts/pull-request.mjs';
@@ -35,10 +36,23 @@ function workOf(agent, setup = () => {}) {
   const before = git('write-tree');
   agent();
   const patch = path.join(home, 'fix.patch');
-  writeFileSync(patch, patchSince(before, repo));
+  writeFileSync(patch, execFileSync('bash', ['-c', patchSince(before)], { cwd: repo })); // which the box does on a copy
   git('reset', '-q', '--hard'); git('clean', '-qfdx');
   return patch;
 }
+
+const BOX = { image: 'i', command: 'true', cwd: '/home/runner/work/a/a', copy: '/home/runner/work/_temp/x', home: 'layer', minutes: 10, owner: { uid: 1001, gid: 1001 }, env: { HOME: '/home/runner' } };
+
+/** Runs a command in a copy of the repository as the box does, but without a container. */
+function inCopy(copy, command, { files = {}, first = '' } = {}) {
+  copyTo(copy, repo);
+  mkdirSync(path.join(copy, FILES));
+  for (const [name, content] of Object.entries(files)) writeFileSync(path.join(copy, FILES, name), content);
+  const args = containerArguments({ ...BOX, command, first });
+  const [shell, ...others] = args.slice(args.lastIndexOf('/bin/bash'));
+  return execFileSync(shell, others, { cwd: copy, stdio: 'pipe', encoding: 'utf8' });
+}
+const prepare = (copy, changes) => inCopy(copy, 'true', changes);
 
 test('a patch survives the way from one machine to the next', () => {
   const patch = workOf(() => {
@@ -58,6 +72,24 @@ test('a patch survives the way from one machine to the next', () => {
   assert.deepEqual(deletions, [{ path: 'src/old.js' }]);
   assert.equal(readFileSync(file('src/cart.js'), 'utf8'), 'one\ntwo\nthree\n', 'nothing of the patch is written to the disk');
   assert.ok(!existsSync(file('src/new file.js')));
+});
+
+test('a copy does not make git see changes that nobody has made', () => {
+  // A file with Windows line ends from before the rule for them. git leaves it alone until it compares it again
+  write('src/Old.cs', 'one\r\n'); git('add', '-A'); git('commit', '-qm', 'second');
+  write('.gitattributes', '*.cs text eol=crlf\n'); git('add', '.gitattributes'); git('commit', '-qm', 'third');
+  const clone = path.join(home, 'clone');
+  git('clone', '-q', repo, clone);
+  repo = clone;
+  // As if the checkout had taken a while. In the first second, git compares everything
+  const later = () => utimesSync(file('.git/index'), Date.now() / 1000 + 60, Date.now() / 1000 + 60);
+  later();
+  const before = git('write-tree');
+  later();
+  assert.equal(git('--no-optional-locks', 'status', '--porcelain'), '', 'nothing has changed here');
+  write('src/cart.js', 'fixed\n');
+  const patch = inCopy(path.join(home, 'copy'), patchSince(before));
+  assert.deepEqual([...patch.matchAll(/^diff --git a\/(\S+)/gm)].map(([, name]) => name), ['src/cart.js']);
 });
 
 test('what the setup changed is not part of the patch', () => {
@@ -89,7 +121,9 @@ test('git refuses patches that leave the repository', () => {
     const patch = path.join(home, 'evil.patch');
     writeFileSync(patch, `diff --git a/${target} b/${target}\nnew file mode 100644\n--- /dev/null\n+++ b/${target}\n@@ -0,0 +1 @@\n+evil\n`);
     assert.throws(() => changesIn(patch, repo), undefined, target);
-    assert.throws(() => apply(patch, repo), undefined, target);
+    assert.throws(() => filesOf(patch, repo), undefined, target);
+    assert.throws(() => prepare(path.join(home, 'copy'), patched(patch)), undefined, target);
+    rmSync(path.join(home, 'copy'), { recursive: true });
   }
   assert.ok(!existsSync(path.join(home, 'outside.txt')));
 });
@@ -104,26 +138,26 @@ test('the check can take back the fix and leave its test, or the other way round
   setup();
   execFileSync('touch', [file('src/cart.js')]); // a setup that touches files
   chmodSync(file('src/old.js'), 0o644);
-  const { fix, tests } = sortOut(apply(patch, repo));
+  const before = git('status', '--porcelain');
+  const { fix, tests } = sortOut(filesOf(patch, repo));
   const names = (list) => list.map(({ path: name, status }) => `${status} ${name}`).sort();
   assert.deepEqual([fix, tests].map(names), [['A src/helper [1].js', 'D src/old.js', 'M app/[id]/ä page.js', 'M src/cart.js'], ['A test/new.test.js', 'M test/cart.test.js']]);
   const copies = ['without', 'old'].map((name) => path.join(home, name));
-  for (const copy of copies) copyTo(copy, repo);
+  [fix, tests].forEach((without, index) => prepare(copies[index], patched(patch, without)));
   const read = (copy, name) => (existsSync(path.join(copy, name)) ? readFileSync(path.join(copy, name), 'utf8') : null);
   const state = (copy) => Object.fromEntries(['src/cart.js', 'src/helper [1].js', 'app/[id]/ä page.js', 'src/old.js', 'test/cart.test.js', 'test/new.test.js', 'generated.js', 'src/helper 1.js'].map((name) => [name, read(copy, name)]));
   const after = { 'src/cart.js': 'fixed\n', 'src/helper [1].js': 'helper\n', 'app/[id]/ä page.js': 'b\n', 'src/old.js': null, 'test/cart.test.js': 'test one\ntest two\n', 'test/new.test.js': 'test three\n', 'generated.js': 'by the setup\n', 'src/helper 1.js': 'changed by the setup\n' };
-  takeBack(fix, copies[0]);
   assert.deepEqual(state(copies[0]), { ...after, 'src/cart.js': 'one\ntwo\nthree\n', 'src/helper [1].js': null, 'app/[id]/ä page.js': 'a\n', 'src/old.js': 'old\n' });
-  takeBack(tests, copies[1]);
   assert.deepEqual(state(copies[1]), { ...after, 'test/cart.test.js': 'test one\n', 'test/new.test.js': null });
-  assert.deepEqual(state(repo), after, 'the repository itself stays as it is');
+  assert.equal(git('status', '--porcelain'), before, 'the repository itself stays as it is');
+  assert.equal(read(repo, 'src/cart.js'), 'one\ntwo\nthree\n');
 });
 
 test('a program that is taken back can still be started', () => {
   write('bin/run', 'one\n'); chmodSync(file('bin/run'), 0o755); git('add', '-A'); git('commit', '-qm', 'second');
   const patch = workOf(() => rmSync(file('bin/run')));
-  takeBack(apply(patch, repo), repo);
-  assert.equal(statSync(file('bin/run')).mode & 0o777 & ~0o022, 0o755);
+  prepare(path.join(home, 'copy'), patched(patch, filesOf(patch, repo)));
+  assert.equal(statSync(path.join(home, 'copy', 'bin/run')).mode & 0o777 & ~0o022, 0o755);
 });
 
 test('knows tests in many languages', () => {
@@ -143,7 +177,7 @@ test('tells the fix from the tests', () => {
     assert.deepEqual(sorted(['scripts/check.sh', 'web/scripts/check.sh', 'src/a.js', 'scripts/recheck.sh'], command), { fix: ['src/a.js', 'scripts/recheck.sh'], tests: ['scripts/check.sh', 'web/scripts/check.sh'] }, command);
   }
   assert.deepEqual(sorted(['tools/check', 'tools/check.py'], './tools/check'), { fix: ['tools/check.py'], tests: ['tools/check'] });
-  assert.deepEqual(sorted(['server.js', 'e2e/a.js'], 'node server.js & node --test e2e/'), { fix: ['server.js'], tests: ['e2e/a.js'] }, 'the application itself is no test');
+  assert.deepEqual(sorted(['server.js', 'config/db', 'e2e/a.js'], 'docker compose up db & node server.js & node --test e2e/'), { fix: ['server.js', 'config/db'], tests: ['e2e/a.js'] }, 'the application itself is no test');
 });
 
 test('stops if there is no room for a copy, but not because of a file that it may not read', () => {
@@ -154,19 +188,29 @@ test('stops if there is no room for a copy, but not because of a file that it ma
 });
 
 test('the tests run without network, and can only write to a copy of the repository', () => {
-  const args = containerArguments({ image: 'i', command: 'npm test; echo $HOME', cwd: '/home/runner/work/a/a', copy: '/home/runner/work/_temp/x', minutes: 10, env: { HOME: '/home/runner' } });
-  for (const needed of ['--network=none', '--read-only', '--cap-drop=ALL', '--volume=/home/runner/work/_temp/x/.git:/home/runner/work/a/a/.git:ro']) assert.ok(args.includes(needed), needed);
-  assert.deepEqual(args.filter((arg) => arg.startsWith('--volume') && !arg.endsWith(':ro')), ['--volume=/home/runner/work/_temp/x:/home/runner/work/a/a']);
-  assert.equal(args.at(-1), 'npm test; echo $HOME', 'one argument, so nothing outside of the container interprets it');
-  const shell = args.slice(args.indexOf('/bin/bash'), -1);
-  const ends = (command) => spawnSync(shell[0], [...shell.slice(1), command]).status;
+  const args = containerArguments({ ...BOX, command: 'npm test; echo $HOME', first: 'git apply x' });
+  for (const needed of ['--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges']) assert.ok(args.includes(needed), needed);
+  assert.deepEqual(args.filter((arg) => arg.startsWith('--volume') && !arg.endsWith(':ro')), ['--volume=layer:/home/runner', '--volume=/home/runner/work/_temp/x:/home/runner/work/a/a']);
+  assert.deepEqual(args.slice(-2), ['npm test; echo $HOME', 'git apply x'], 'one argument each, so nothing outside of the container interprets them');
+  const shell = args.slice(args.lastIndexOf('/bin/bash'), -2);
+  const ends = (command, first = '') => spawnSync(shell[0], [...shell.slice(1), command, first]).status;
   assert.deepEqual([ends('true\ntrue'), ends('false\ntrue'), ends('false | cat')], [0, 1, 1], 'one line that fails is enough');
+  assert.deepEqual([ends('exit 3', 'true'), ends('true', 'false && true')], [3, 121], 'and it is clear what has failed');
+  for (const code of [121, 124, 125, 137]) assert.equal(ends(`exit ${code}`), 1, 'these mean something else out here');
 });
 
-test('the tests get what the setup prepared, but nothing that sounds like a secret', () => {
-  const env = { PATH: '/bin', HOME: '/home/runner', DATABASE_URL: 'sqlite://x', JAVA_HOME: '/usr/lib/jvm/21', NPM_TOKEN: 'x', DB_SECRET: 'x', api_key: 'x', GITHUB_ENV: 'x', RUNNER_TEMP: 'x', ACTIONS_RUNTIME_URL: 'x', PATCH: 'x', TEST_COMMAND: 'x', TMPDIR: '/x', 'BASH_FUNC_x%%': '() { :; }' };
-  const passed = containerArguments({ image: 'i', command: 'true', cwd: '/repo', copy: '/copy', minutes: 10, env }).filter((arg) => arg.startsWith('--env=')).map((arg) => arg.slice(6));
-  assert.deepEqual(passed.sort(), ['CI=true', 'DATABASE_URL', 'HOME', 'JAVA_HOME', 'LANG=C.UTF-8', 'PATH'], 'names without a value, so it does not end up in the log');
+test('the tests get the variables of the machine, but nothing of ours, and nothing that sounds like a secret', () => {
+  const env = { PATH: '/bin', HOME: '/home/runner', DATABASE_URL: 'sqlite://x', JAVA_HOME: '/usr/lib/jvm/21', NPM_TOKEN: 'x', DB_SECRET: 'x', api_key: 'x', GITHUB_ENV: 'x', RUNNER_TEMP: 'x', ACTIONS_RUNTIME_URL: 'x', SUDO_USER: 'x', DOCKER_HOST: 'x', PATCH: 'x', SCRIPTS: 'x', TESTS: 'x', LOG: 'x', TMPDIR: '/x', 'BASH_FUNC_x%%': '() { :; }' };
+  const passed = containerArguments({ ...BOX, env }).filter((arg) => arg.startsWith('--env=')).map((arg) => arg.slice(6));
+  assert.deepEqual(passed.sort(), ['CI=true', 'DATABASE_URL=sqlite://x', 'HOME=/home/runner', 'JAVA_HOME=/usr/lib/jvm/21', 'LANG=C.UTF-8', 'PATH=/bin']);
+});
+
+test('with a Docker of its own, the box gets the network of that one and nothing else', () => {
+  const [without, its] = [undefined, '/temp/docker'].map((docker) => containerArguments({ ...BOX, docker }));
+  const added = its.filter((arg) => !without.includes(arg));
+  assert.deepEqual(added.filter((arg) => !arg.startsWith('--env=')), ['--network=container:sentry-to-pr-docker', '--volume=/temp/docker/tmp:/tmp', '--volume=/temp/docker:/box:ro']);
+  assert.ok(added.includes('--env=DOCKER_HOST=unix:///box/docker.sock'));
+  assert.deepEqual(without.filter((arg) => !its.includes(arg)), ['--network=none', '--tmpfs=/tmp:exec,mode=1777'], 'and every other lock stays');
 });
 
 test('adds up the tokens of the agent and its helpers', () => {

@@ -3,11 +3,27 @@
 approval_policy = "never" # there is nobody to ask
 web_search = "disabled" # runs on OpenAI's servers, so the sandbox would not stop it
 
+# Above 272,000 tokens, OpenAI charges twice as much. So it sums up what it knows before that
+model_auto_compact_token_limit = 240000
+
+project_doc_fallback_filenames = ["CLAUDE.md"] # for repositories without an AGENTS.md
+
+# A tool that runs a command in the closed box in which the fix is checked in the end, see scripts/tool.mjs
+[mcp_servers.tests]
+url = "http://127.0.0.1:4815/mcp"
+required = true
+startup_timeout_sec = 30
+tool_timeout_sec = 3600
+enabled_tools = ["run_tests"]
+default_tools_approval_mode = "approve"
+omit_tools_from = ["deferred", "code_mode"] # or the model would have to search for it first
+
 [features]
 network_proxy = true # belongs to the network at the end of this file. Without it, that would be wide open
 
 [shell_environment_policy]
 ignore_default_excludes = false # hides variables with KEY, SECRET or TOKEN in their name, which Codex passes on by default
+exclude = ["NODE_OPTIONS", "FORCE_COLOR"] # from openai/codex-action. Node 20 does not start with the first one
 
 [permissions.fix]
 description = "Read the machine, write to the repository, no way out, no shared temporary files"
@@ -21,6 +37,6 @@ extends = ":workspace"
 [permissions.fix.network]
 # Gives the commands a network of their own. There is nothing in it but a proxy by Codex, and that refuses every address,
 # because this file does not allow any. With "false", nothing could get out either, but Codex would block so much that many
-# tests fail or hang: everything that opens a port, FastAPI's test client, execSync in Node.
+# programs fail or hang: everything that opens a port, execSync in Node. The tests themselves run with the tool above.
 enabled = true
 enable_socks5 = false

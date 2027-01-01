@@ -21,8 +21,8 @@ const PROTECTED = [
   /(?:^|\/)(?:go\.(?:mod|sum|work)|Cargo\.(?:toml|lock)|build\.rs|Gemfile(?:\.lock)?|[^/]+\.gemspec|composer\.(?:json|lock)|mix\.(?:exs|lock)|pubspec\.(?:yaml|lock))$/,
   /(?:^|\/)(?:Podfile(?:\.lock)?|Cartfile[^/]*|Package\.(?:swift|resolved)|[^/]+\.sbt|environment\.ya?ml|flake\.(?:nix|lock)|conanfile\.(?:py|txt)|vcpkg\.json|stack\.yaml(?:\.lock)?|[^/]+\.cabal)$/,
   /(?:^|\/)(?:pom\.xml|[^/]+\.gradle(?:\.kts)?|gradle\.properties|gradlew(?:\.bat)?|gradle\/.*|[^/]+\.(?:cs|fs|vb)proj|[^/]+\.(?:props|targets)|packages\.lock\.json|nuget\.config)$/i,
-  // Instructions and settings of agents
-  /(?:^|\/)(?:AGENTS|CLAUDE|GEMINI)[^/]*\.md$|(?:^|\/)\.(?:codex|claude|cursor|agents|gemini|windsurf|clinerules|continue|mcp)[^/]*(?:\/|$)|(?:^|\/)(?:copilot-instructions\.md|SKILL\.md)$/i,
+  // Instructions and settings of agents. In the job "learn", Codex also follows what people have written for people
+  /(?:^|\/)(?:README|CONTRIBUTING)(?:[^/]*\.(?:mdx?|markdown|rst|txt|a(?:scii)?doc|rdoc|org))?$|(?:^|\/)(?:AGENTS|CLAUDE|GEMINI)[^/]*\.md$|(?:^|\/)\.(?:codex|claude|cursor|agents|gemini|windsurf|clinerules|continue|mcp)[^/]*(?:\/|$)|(?:^|\/)(?:copilot-instructions\.md|SKILL\.md)$/i,
   // Settings with secrets
   /(?:^|\/)\.env[^/]*$/,
 ];
@@ -129,18 +129,23 @@ const list = (changes) =>
   changes.map(({ path, status, added, deleted }) => `${code(path)} (${{ A: 'new', D: 'deleted' }[status] ?? `+${added} −${deleted}`})`).join(', ');
 
 /**
- * What the tests have shown. `check`: { without, with, old }, each "pass", "fail", "timeout", "none" or empty. `fix` and
- * `tests` come from sortOut. It only says which changes were left out in which run. Which file is a test is a guess.
+ * What the tests have shown. `check`: { before, without, with, old }, each "pass", "fail", "timeout", "none" or empty. `fix`
+ * and `tests` come from sortOut. It only says which changes were left out in which run. Which file is a test is a guess.
  */
 export function findings(check, { fix, tests }) {
-  if (!check.with) return '**Nothing was tested**, because this workflow has no command for tests.';
+  if (!check.with) {
+    return `**Nothing was tested.** ${check.before === 'none' || !check.before
+      ? 'Codex has found no tests in this project, or not how they run.'
+      : 'The tests did not work here, although nothing was changed yet. Codex looks at that again in one of the next runs.'}`;
+  }
+  if (check.before === 'builds') return 'The application can still be built with this change. But `test.sh` uses **no file of the tests**, so maybe none has run.';
   if (tests.length && !fix.length) return `The tests pass with this change. But **every changed file looks like a part of the tests**, so they could not run without the fix: ${list(tests)}.`;
   const first = {
     fail: `The tests **fail without the changes to ${list(fix)}, and pass with them**.${fix.some(({ status }) => status === 'A') ? ' New files were missing then, and that alone can make a test fail.' : ''}`,
     pass: `The tests pass with this change. But **they also pass without the changes to ${list(fix)}**, so they prove nothing about the error.`,
     timeout: `The tests pass with this change. **Without the changes to ${list(fix)}, they did not end in time.** That can be the error, or just a slow start.`,
   }[check.without] ?? 'The tests pass with this change. **No new test was found for the error.**';
-  const look = 'An old test may not fit the fix, or the command also checks something like the coverage. Look at these files first, and at the log of the run.';
+  const look = 'An old test may not fit the fix, or `test.sh` also checks something like the coverage. Look at these files first, and at the log of the run.';
   const second = {
     pass: `With the fix, they also pass without the changes to ${list(tests)}.`,
     fail: `**But with the fix, they fail without the changes to ${list(tests)}.** ${look}`,
@@ -151,7 +156,23 @@ export function findings(check, { fix, tests }) {
 
 export const title = (answer, issue) => `${line(answer.title, 72) || 'Fix an error from Sentry'} (${issue.shortId})`;
 
-export function body({ answer, issue, results, usage, run }) {
+/** A script as a block of code. It cannot end that itself, because the line at the end is longer than any such line in it. */
+export function block(script, max = 20_000) {
+  const text = script.replace(HIDDEN, '').trim();
+  const line = '~'.repeat(Math.max(8, ...[...text.matchAll(/~+/g)].map(([tildes]) => tildes.length + 1)));
+  return `${line}bash\n${text.slice(0, max)}${text.length > max ? '\n# ... and more. The whole script is in the files of the run' : ''}\n${line}`;
+}
+
+/** The two scripts that Codex has written in the job "learn", and what it has said about them. Nobody else has chosen these tests. */
+export const show = ({ setup, test, note }) => [
+  '<details><summary>How Codex installs and tests this project</summary>',
+  prose(note),
+  ...[['It runs this on a new machine', setup], ['And this without a network', test]].filter(([, text]) => text.trim()).map(([name, text]) => `${name}:\n\n${block(text)}`),
+  'If something is wrong, write into the `AGENTS.md` or `CLAUDE.md` in the root folder how it has to be. Then Codex looks again.',
+  '</details>',
+].filter(Boolean).join('\n\n');
+
+export function body({ answer, issue, results, scripts, usage, run }) {
   const seen = [`seen ${Number(issue.count) || 'a few'} times`, issue.userCount && `by ${Number(issue.userCount)} users`].filter(Boolean).join(' ');
   return [
     `Fixes ${issue.shortId}`,
@@ -159,6 +180,7 @@ export function body({ answer, issue, results, usage, run }) {
     `**Change.** ${prose(answer.change) || 'The agent gave no description.'}`,
     answer.doubts.trim() && `**To check.** ${prose(answer.doubts)}`,
     results,
+    (scripts?.setup || scripts?.test || scripts?.note) && show(scripts),
     '---',
     `[The error in Sentry](${issue.url}), ${seen}, first on ${String(issue.firstSeen).slice(0, 10)} · [This run](${run}) · ${bill(usage)}`,
     'Written by an AI that read an error report, and parts of such reports come from outside. Please read it like a pull request from somebody you do not know. Workflows on GitHub wait until you approve them.',

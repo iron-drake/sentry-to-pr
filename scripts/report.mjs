@@ -22,7 +22,7 @@ const MASKS = [
   [/(\b[a-z][a-z0-9+.-]{1,30}:\/\/)[^\s/@]{1,200}@/gi, '$1<credential>@'],
   [/\b(?:Bearer|Basic)\s+[\w.~+/=-]{8,}/gi, '<credential>'],
   [/\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?/g, '<token>'],
-  [/\b(?:(?:sk|pk|rk|gh[opsur]|github_pat|glpat|xox[abps]|sntr[yus]\w?)[-_][\w-]{12,}|(?:AKIA|ASIA)[A-Z\d]{16}|AIza[\w-]{35}|npm_\w{36}|SG\.[\w-]{16,}\.[\w-]{16,})/g, '<key>'],
+  [/\b(?:(?:sk|pk|rk|gh[opsur]|github_pat|glpat|xox[abps])[-_][\w-]{12,}|sntr[a-z]{1,2}_[\w+/=-]{12,}|(?:AKIA|ASIA)[A-Z\d]{16}|AIza[\w-]{35}|npm_\w{36}|SG\.[\w-]{16,}\.[\w-]{16,})/g, '<key>'],
   // "password=abc123", "API key 9f8e7d6c": only with a digit in it, or "unexpected token" would lose its meaning
   [/\b((?:api|access|secret|private|auth)[ _-]?key|token|secret|password|passwd|pwd)(["']?(?:\s*[:=]\s*|\s+)["']?)(?=[^\s"',;&]{0,80}\d)[^\s"',;&]{6,}/gi, '$1$2<credential>'],
   [/\b[\da-f]{32,}\b/gi, (hex) => `<${hex.length} hex characters>`],

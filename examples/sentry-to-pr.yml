@@ -1,4 +1,5 @@
-# Copy this to .github/workflows/sentry-to-pr.yml in the repository of your application.
+# Copy this to .github/workflows/sentry-to-pr.yml in the repository of your application. There is nothing to fill in. It only
+# needs the two secrets at the end.
 
 name: Sentry to PR
 run-name: ${{ inputs.issue && format('Sentry issue {0}', inputs.issue) || 'Next Sentry issue' }}
@@ -13,7 +14,7 @@ on:
         type: boolean
         default: false
   # With these two lines, the workflow asks Sentry every hour for new errors that keep coming back, and takes the one with
-  # the most users that it has not tried yet. It only looks in the environment that you name at the end.
+  # the most users that it has not tried yet.
   # schedule:
   #   - cron: "23 * * * *"
 
@@ -34,11 +35,6 @@ jobs:
     with:
       issue: ${{ inputs.issue }}
       force: ${{ inputs.force || false }}
-      sentry-org: acme
-      sentry-project: storefront
-      sentry-environment: production # as Sentry calls it. Next.js on Vercel, for example, may send vercel-production
-      setup: npm ci
-      test: npm test # has to pass without network before anything is changed
     secrets:
       sentry-token: ${{ secrets.SENTRY_TOKEN }}
       openai-key: ${{ secrets.OPENAI_API_KEY }}

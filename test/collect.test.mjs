@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { branchFor, issueNumber, reasonToSkip, reasonToWait } from '../scripts/collect.mjs';
+import { branchFor, fromToken, issueNumber, reasonToSkip, reasonToWait } from '../scripts/collect.mjs';
 
 const now = Date.parse('2027-01-02T12:00:00Z');
 const attempt = (hours) => ({ created_at: new Date(now - hours * 3_600_000).toISOString() });
@@ -56,4 +56,18 @@ test('waits while its pull requests pile up', () => {
   const theirs = [pull('sentry/upgrade-sdk'), pull('sentry'), pull('feature/x'), pull('sentry-to-pr/from-a-fork', 2), pull('sentry-to-pr/from-a-deleted-fork', null)];
   assert.equal(wait({ open: [pull('sentry-to-pr/shop-1'), ...theirs] }), null);
   assert.match(wait({ open: [pull('sentry-to-pr/shop-1'), ...theirs, pull('sentry-to-pr/shop-2')] }), /2 pull requests/);
+});
+
+test('reads what the token of a service account says, and nothing from others', () => {
+  const token = (data) => `sntrym_${Buffer.from(JSON.stringify(data)).toString('base64')}_${'aB3+/'.repeat(8)}xyz`;
+  assert.deepEqual(fromToken(token({ iat: 1798761600.5, url: 'https://sentry.io', region_url: 'https://de.sentry.io', org: 'acme-gmbh' })), { org: 'acme-gmbh', url: 'https://de.sentry.io' });
+  assert.deepEqual(fromToken(token({ url: 'https://sentry.example.com', org: 'x' })), { org: 'x', url: 'https://sentry.example.com' });
+  for (const other of [undefined, '', `sntryu_${'a'.repeat(64)}`, 'a'.repeat(64), 'sntrym_bm8ganNvbg==_x']) assert.deepEqual(fromToken(other), {}, String(other));
+});
+
+test('knows what is not live', () => {
+  const from = (environment, anywhere = false) => skip({ report: { ...usual.report, tags: { environment } }, anywhere });
+  for (const name of ['development', 'dev', 'Staging', 'staging-2', 'vercel-preview', 'local', 'localhost', 'test', 'ci', 'qa-eu']) assert.match(from(name) ?? 'tried', /It comes from/, name);
+  for (const name of ['production', 'eu-west', 'latest', 'devices', 'precious', undefined]) assert.equal(from(name), null, name);
+  assert.equal(from('staging', true), null, 'somebody has asked for it');
 });
