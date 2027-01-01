@@ -1,5 +1,7 @@
 // What a patch may contain, and how the agent's words get into a pull request.
 
+import { isTest } from './check.mjs';
+
 /**
  * Files that the agent may not touch, because a change there works before anybody has read it (CI, previews, install
  * scripts, dependencies), or steers the next agent. A fix that needs one of them is a job for a person.
@@ -13,6 +15,7 @@ const PROTECTED = [
   /(?:^|\/)\.git[^/]*$/,
   /(?:^|\/)(?:Dockerfile[^/]*|Containerfile[^/]*|[^/]+\.dockerfile|(?:docker-)?compose[^/]*\.ya?ml|(?:GNU)?makefile|justfile|Taskfile\.ya?ml|Rakefile|(?:nox|fab)file\.py|tox\.ini)$/i,
   // Dependencies and what runs when they are installed
+  /(?:^|\/)(?:node_modules\/|\.cargo\/|bunfig\.toml$)/,
   /(?:^|\/)(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-(?:lock|workspace)\.yaml|bun\.lockb?|deno\.(?:jsonc?|lock)|\.npmrc|\.yarnrc(?:\.yml)?|\.yarn\/.*|\.pnp\.[^/]+|\.pnpmfile\.c?js)$/,
   /(?:^|\/)(?:requirements[^/]*\.(?:txt|in)|pyproject\.toml|uv\.(?:lock|toml)|poetry\.lock|pdm\.lock|Pipfile(?:\.lock)?|setup\.(?:py|cfg)|pip\.conf|[^/]+\.pth|(?:site|user)customize\.py)$/,
   /(?:^|\/)(?:go\.(?:mod|sum|work)|Cargo\.(?:toml|lock)|build\.rs|Gemfile(?:\.lock)?|[^/]+\.gemspec|composer\.(?:json|lock)|mix\.(?:exs|lock)|pubspec\.(?:yaml|lock))$/,
@@ -35,6 +38,8 @@ export function objection(changes, more = []) {
   if (changes.length > LIMITS.files) return `It changes ${changes.length} files. More than ${LIMITS.files} are too many for a fix that nobody asked for.`;
   const guarded = changes.filter(({ path }) => [...PROTECTED, ...more].some((pattern) => pattern.test(path)));
   if (guarded.length) return `It changes files that only people may change: ${guarded.map(({ path }) => code(path)).join(', ')}.`;
+  const lost = changes.filter(({ path, status }) => status === 'D' && isTest(path));
+  if (lost.length) return `It deletes tests, or files that belong to them: ${lost.map(({ path }) => code(path)).join(', ')}.`;
   const odd = changes.filter(({ status, mode }) => status !== 'D' && mode !== '100644' && mode !== '100755');
   if (odd.length) return `It creates links instead of files: ${odd.map(({ path }) => code(path)).join(', ')}.`;
   const runnable = changes.filter(({ status, mode }) => status === 'A' && mode === '100755');
@@ -119,31 +124,41 @@ export function bill({ model, tokens } = {}) {
 
 // ---------------------------------------------------------------- the pull request
 
-const RESULTS = {
-  proven: 'The new test **fails without the fix and passes with it**. Both runs were on a fresh machine, not on the agent’s.',
-  passes: 'All tests pass with the fix. But the new test passes without it, too, so **it does not prove anything**.',
-  slow: 'All tests pass with the fix. Without it, they **did not end in time**. That can be the error, or just a slow start.',
-  untested: 'All tests pass with the fix. **There is no new test for it.**',
-  unchecked: '**Nothing was tested**, because this workflow has no command for tests.',
-};
+/** A list of files that says what has happened to them. */
+const list = (changes) =>
+  changes.map(({ path, status, added, deleted }) => `${code(path)} (${{ A: 'new', D: 'deleted' }[status] ?? `+${added} −${deleted}`})`).join(', ');
 
-/** `check`: { without, with }, each "pass", "fail", "timeout", "none" or empty. */
-export function verdict(check) {
-  if (!check.with) return 'unchecked';
-  if (check.with !== 'pass') return 'broken';
-  return { fail: 'proven', timeout: 'slow', pass: 'passes' }[check.without] ?? 'untested';
+/**
+ * What the tests have shown. `check`: { without, with, old }, each "pass", "fail", "timeout", "none" or empty. `fix` and
+ * `tests` come from sortOut. It only says which changes were left out in which run. Which file is a test is a guess.
+ */
+export function findings(check, { fix, tests }) {
+  if (!check.with) return '**Nothing was tested**, because this workflow has no command for tests.';
+  if (tests.length && !fix.length) return `The tests pass with this change. But **every changed file looks like a part of the tests**, so they could not run without the fix: ${list(tests)}.`;
+  const first = {
+    fail: `The tests **fail without the changes to ${list(fix)}, and pass with them**.${fix.some(({ status }) => status === 'A') ? ' New files were missing then, and that alone can make a test fail.' : ''}`,
+    pass: `The tests pass with this change. But **they also pass without the changes to ${list(fix)}**, so they prove nothing about the error.`,
+    timeout: `The tests pass with this change. **Without the changes to ${list(fix)}, they did not end in time.** That can be the error, or just a slow start.`,
+  }[check.without] ?? 'The tests pass with this change. **No new test was found for the error.**';
+  const look = 'An old test may not fit the fix, or the command also checks something like the coverage. Look at these files first, and at the log of the run.';
+  const second = {
+    pass: `With the fix, they also pass without the changes to ${list(tests)}.`,
+    fail: `**But with the fix, they fail without the changes to ${list(tests)}.** ${look}`,
+    timeout: `**But with the fix, they did not end in time without the changes to ${list(tests)}.** ${look}`,
+  }[check.old];
+  return [`${first} All runs were on a fresh machine, not on the agent’s.`, second].filter(Boolean).join('\n\n');
 }
 
 export const title = (answer, issue) => `${line(answer.title, 72) || 'Fix an error from Sentry'} (${issue.shortId})`;
 
-export function body({ answer, issue, check, usage, run }) {
+export function body({ answer, issue, results, usage, run }) {
   const seen = [`seen ${Number(issue.count) || 'a few'} times`, issue.userCount && `by ${Number(issue.userCount)} users`].filter(Boolean).join(' ');
   return [
     `Fixes ${issue.shortId}`,
     `**Cause.** ${prose(answer.cause) || 'The agent gave none.'}`,
     `**Change.** ${prose(answer.change) || 'The agent gave no description.'}`,
     answer.doubts.trim() && `**To check.** ${prose(answer.doubts)}`,
-    RESULTS[verdict(check)],
+    results,
     '---',
     `[The error in Sentry](${issue.url}), ${seen}, first on ${String(issue.firstSeen).slice(0, 10)} · [This run](${run}) · ${bill(usage)}`,
     'Written by an AI that read an error report, and parts of such reports come from outside. Please read it like a pull request from somebody you do not know. Workflows on GitHub wait until you approve them.',

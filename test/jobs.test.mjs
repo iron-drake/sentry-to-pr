@@ -97,12 +97,15 @@ test('collect writes everything that the other jobs need', async () => {
   answers = world();
   const { failed, output, log } = await collect();
   assert.equal(failed, false, log);
-  assert.deepEqual(output, { go: 'true', id: '42', sha: 'abc123' });
-  for (const name of ['prompt.md', 'issue.json', 'answer.schema.json', 'codex.toml', 'scripts/pack.mjs', 'scripts/check.mjs', 'scripts/propose.mjs', 'scripts/common.mjs']) assert.ok(existsSync(path.join(home, 'brief', name)), name);
+  assert.deepEqual({ ...output, red: '' }, { go: 'true', id: '42', sha: 'abc123', red: '' });
+  for (const name of ['prompt.md', 'issue.json', 'answer.schema.json', 'codex.toml', 'scripts/ready.mjs', 'scripts/pack.mjs', 'scripts/check.mjs', 'scripts/propose.mjs', 'scripts/common.mjs']) assert.ok(existsSync(path.join(home, 'brief', name)), name);
   const prompt = readFileSync(path.join(home, 'brief', 'prompt.md'), 'utf8');
-  assert.match(prompt, /Run the tests with `unset \$\(compgen -e \| grep -i proxy\); npm test`/);
+  assert.match(prompt, /Run the tests with `unset \$\(compgen -e \| grep -i proxy\); npm test`\. They have to pass/);
   assert.match(prompt, /"file": "src\/cart\.js"/);
+  assert.match(prompt, /the tests as they are now run against your fix, too/);
   assert.ok(!prompt.includes('{{'));
+  await collect({ TEST_COMMAND: '' });
+  assert.match(readFileSync(path.join(home, 'brief', 'prompt.md'), 'utf8'), /There is no command for tests here(?![^]*run against your fix)/);
   assert.deepEqual(JSON.parse(readFileSync(path.join(home, 'brief', 'issue.json'), 'utf8')), { id: '42', shortId: 'SHOP-1A', url: issue.permalink, count: '14', userCount: 9, firstSeen: issue.firstSeen, branch: 'sentry-to-pr/shop-1a', base: 'main' });
   assert.deepEqual([...new Set(calls.filter(({ name }) => name.includes('/api/0/')).map(({ token }) => token))], ['Bearer sentry']);
   assert.deepEqual([...new Set(calls.filter(({ name }) => name.includes('/repos/')).map(({ token }) => token))], ['Bearer github'], 'each side only gets its own token');
@@ -210,6 +213,47 @@ test('collect lets the others pass when Codex cannot begin with one issue', asyn
   assert.equal((await collect(alone)).output.id, '90', 'and the next day it gets its turn again');
 });
 
+test('collect does not try again and again to get tests to pass that fail by themselves', async (context) => {
+  const shop = { SENTRY_PROJECT: 'storefront', SETUP: 'npm ci' };
+  answers = world();
+  const nameFor = async (env) => (await collect({ ...shop, ...env })).output.red;
+  const red = await nameFor({});
+  assert.match(red, /^sentry-red-[0-9a-f]{16}$/);
+  assert.equal(await nameFor({}), red);
+  for (const other of [{ SENTRY_PROJECT: 'billing' }, { SETUP: 'npm ci --prefix web' }, { TEST_COMMAND: 'npm run unit' }, { MINUTES: '30' }]) assert.notEqual(await nameFor(other), red, 'says nothing about this one');
+  answers = world({ 'GET /repos/acme/shop/commits/main': [200, { sha: 'def456' }], 'GET /repos/acme/shop/git/trees/def456': [200, { truncated: false, tree: [{ type: 'blob', path: 'src/cart.js' }] }] });
+  assert.notEqual(await nameFor({}), red, 'another commit, another chance');
+
+  const failed = (hours, more) => hours.map((hour, index) => artifact(red, { run: 50 + index, created_at: ago(hour), ...more }));
+  const cases = {
+    'three times within a day': [failed([3, 2, 1]), false],
+    'only twice': [failed([2, 1]), true],
+    'the next day': [failed([30, 2, 1]), true],
+    'one of them is this run, started again': [[...failed([3, 2]), artifact(red, { run: 5 })], true],
+    'a fork claims it': [failed([3, 2, 1], { repo: 2 }), true],
+  };
+  for (const [name, [artifacts, go]] of Object.entries(cases)) {
+    await context.test(name, async () => {
+      answers = world({ artifacts });
+      calls = [];
+      const quiet = await collect({ ...alone, ...shop });
+      assert.deepEqual([quiet.failed, quiet.output.go], [false, String(go)], quiet.log);
+      assert.equal(/failed three times within 24 hours/.test(quiet.log), !go);
+      assert.equal(calls.some(({ name: call }) => call.includes('/api/0/')), go, 'Sentry is not even asked');
+      const asked = await collect(shop);
+      assert.deepEqual([asked.failed, asked.output.go], [!go, String(go)], 'the relay can start many at once, so this holds for them, too');
+      assert.equal((await collect({ ...shop, FORCE: 'true' })).output.go, 'true', 'but a person can insist');
+    });
+  }
+});
+
+test('collect does not accept more minutes than the jobs have', async () => {
+  answers = world();
+  assert.equal((await collect({ MINUTES: '50' })).failed, false);
+  const { failed, log } = await collect({ MINUTES: '51' });
+  assert.ok(failed && /"test-minutes" can be 50 at most/.test(log));
+});
+
 test('collect goes on when one issue is odd, but not for long', async (context) => {
   const event = (id) => `GET /api/0/organizations/acme/issues/${id}/events/recommended/`;
   const issues = { 42: [{}, {}], 87: [{}, {}], 88: [{}, {}], 89: [{}, {}], 90: [{}, {}] };
@@ -311,11 +355,13 @@ const accepting = () => ({
 });
 
 /** `change`: what the agent did in the repository. */
-function propose({ answer = good, change = (repo) => writeFileSync(path.join(repo, 'src/cart.js'), 'fixed\n'), ...env } = {}) {
+function propose({ answer = good, tests = false, change = (repo) => writeFileSync(path.join(repo, 'src/cart.js'), 'fixed\n'), ...env } = {}) {
   const repo = path.join(home, 'repo');
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: repo });
   mkdirSync(path.join(repo, 'src'), { recursive: true });
-  git('init', '-q'); writeFileSync(path.join(repo, 'src/cart.js'), 'broken\n'); git('add', '-A'); git('commit', '-qm', 'x');
+  git('init', '-q'); writeFileSync(path.join(repo, 'src/cart.js'), 'broken\n');
+  if (tests) { mkdirSync(path.join(repo, 'test')); writeFileSync(path.join(repo, 'test/cart.test.js'), 'a test\n'); }
+  git('add', '-A'); git('commit', '-qm', 'x');
   change(repo);
   git('add', '-A');
   const [brief, work] = ['brief', 'work'].map((name) => path.join(home, name));
@@ -326,7 +372,7 @@ function propose({ answer = good, change = (repo) => writeFileSync(path.join(rep
   writeFileSync(path.join(work, 'answer.json'), typeof answer === 'string' ? answer : JSON.stringify(answer));
   writeFileSync(path.join(work, 'usage.json'), JSON.stringify({ model: 'gpt-6.2-sol', tokens: { input: 400000, cached: 300000, written: 0, output: 10000 } }));
   writeFileSync(path.join(brief, 'issue.json'), JSON.stringify({ id: '42', shortId: 'SHOP-1A', url: issue.permalink, count: '14', userCount: 9, firstSeen: issue.firstSeen, branch: 'sentry-to-pr/shop-1a', base: 'main' }));
-  return run('propose.mjs', { BRIEF: brief, WORK: work, CHECK: 'success', WITHOUT: 'fail', WITH: 'pass', ...env }, repo);
+  return run('propose.mjs', { BRIEF: brief, WORK: work, CHECK: 'success', WITHOUT: 'fail', WITH: 'pass', OLD: 'pass', ...env }, repo);
 }
 const body = (name) => calls.find((call) => call.name === name)?.body;
 
@@ -352,7 +398,9 @@ test('propose writes nothing when there is a reason against it', async (context)
     'nothing changed': [{ change: () => {} }, /changed nothing/],
     'the tests fail with the fix': [{ WITH: 'fail' }, /do not pass/],
     'a forbidden file': [{ change: (repo) => writeFileSync(path.join(repo, 'package.json'), '{}') }, /only people may change: `package\.json`/],
-    'a result that got lost': [{ WITHOUT: '', WITH: '' }, /their result got lost/],
+    'a result that got lost': [{ WITHOUT: '', WITH: '', OLD: '' }, /their result got lost/],
+    'only the result of the old tests got lost': [{ OLD: '' }, /their result got lost/],
+    'a test that is gone': [{ tests: true, change: (repo) => { writeFileSync(path.join(repo, 'src/cart.js'), 'fixed\n'); rmSync(path.join(repo, 'test/cart.test.js')); } }, /deletes tests, or files that belong to them: `test\/cart\.test\.js`/],
     'a copy of this project': [{ COPIED: 'true', change: (repo) => writeFileSync(path.join(repo, 'codex.toml'), 'x') }, /only people may change: `codex\.toml`/],
     'the scripts in a copy of this project': [{ COPIED: 'true', change: (repo) => { mkdirSync(path.join(repo, 'scripts')); writeFileSync(path.join(repo, 'scripts/propose.mjs'), 'x'); } }, /only people may change: `scripts\/propose\.mjs`/],
     'a file that this project protects': [{ PROTECT: '^docs/\n^src/cart', change: (repo) => writeFileSync(path.join(repo, 'src/cart.js'), 'x') }, /only people/],
@@ -439,8 +487,18 @@ test('propose explains why GitHub does not allow an older commit', async () => {
 
 test('propose says so when there is no command for tests', async () => {
   answers = accepting();
-  await propose({ CHECK: 'skipped', WITHOUT: '', WITH: '' });
+  await propose({ CHECK: 'skipped', WITHOUT: '', WITH: '', OLD: '' });
   assert.match(body('POST /repos/acme/shop/pulls').body, /Nothing was tested/);
+});
+
+test('propose warns when the old tests do not pass any more', async () => {
+  answers = accepting();
+  const change = (repo) => { for (const name of ['src/cart.js', 'test/cart.test.js', 'run.sh']) writeFileSync(path.join(repo, name), 'changed\n'); };
+  const { output, log } = await propose({ tests: true, change, OLD: 'fail', TEST_COMMAND: 'bash run.sh' });
+  assert.ok(output.url, log);
+  const text = body('POST /repos/acme/shop/pulls').body;
+  assert.match(text, /The tests \*\*fail without the changes to `src\/cart\.js` \(\+1 −1\), and pass with them\*\*/);
+  assert.match(text, /\*\*But with the fix, they fail without the changes to `run\.sh` \(new\), `test\/cart\.test\.js` \(\+1 −1\)\.\*\*/);
 });
 
 test('in the application itself, a folder "scripts" is nothing special', async () => {

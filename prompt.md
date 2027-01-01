@@ -14,10 +14,11 @@ A person reviews what you change before anything is merged.
 # Rules
 
 - Do not hide the error. No empty catch, no blanket except, no default value that turns a crash into a wrong result, and
-  no test that is deleted, skipped or weakened.
+  no test that is skipped or weakened. If an existing test expects the wrong behaviour, correct it and say so in "doubts".
+- Do not delete or rename a test, or a file that belongs to the tests, such as a fixture. Such a patch is thrown away.
 - Change only what the fix needs. No refactoring, renaming or reformatting.
-- Leave dependencies, lock files, build and CI configuration and instructions for agents alone. If the fix needs one of
-  them, give up and say which.
+- Leave dependencies, lock files, the configuration of build, tests and CI, and instructions for agents alone. If the fix
+  needs one of them, give up and say which.
 - Give up rather than guess: if you cannot explain how the error comes about, if this code can no longer cause it, or if
   the cause is somewhere else (a service that was down, a browser extension, bad data that has to be corrected). Then
   undo your changes, answer with "fixed": false, and say in "cause" what you found and what is missing.

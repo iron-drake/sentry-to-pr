@@ -7,7 +7,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { ApiError, fail, github, isMain, output, request, summary } from './common.mjs';
 import { git } from './pack.mjs';
-import { bill, body, line, objection, prose, readAnswer, title, verdict } from './pull-request.mjs';
+import { sortOut } from './check.mjs';
+import { bill, body, findings, line, objection, prose, readAnswer, title } from './pull-request.mjs';
 
 /** Applies the patch to the index only, so not one file of it is written to the disk, and lists what it changes. */
 export function changesIn(patch, cwd) {
@@ -96,13 +97,13 @@ async function openPullRequest(repository, pull) {
 }
 
 async function main() {
-  const { BRIEF, WORK, CHECK, WITHOUT, WITH, DRAFT, PROTECT, COPIED, GITHUB_REPOSITORY: repository, GITHUB_SERVER_URL, GITHUB_RUN_ID } = process.env;
+  const { BRIEF, WORK, CHECK, WITHOUT, WITH, OLD, TEST_COMMAND, DRAFT, PROTECT, COPIED, GITHUB_REPOSITORY: repository, GITHUB_SERVER_URL, GITHUB_RUN_ID } = process.env;
   const cwd = process.cwd();
   const json = (folder, name) => JSON.parse(readFileSync(path.join(folder, name), 'utf8'));
   const issue = json(BRIEF, 'issue.json');
   const usage = json(WORK, 'usage.json');
   const answer = readAnswer(readFileSync(path.join(WORK, 'answer.json'), 'utf8'));
-  const check = { without: WITHOUT, with: WITH };
+  const check = { without: WITHOUT, with: WITH, old: OLD };
 
   const stop = (reason) => {
     output({ url: '' });
@@ -118,8 +119,8 @@ async function main() {
   const problem = objection(changes, more);
   if (problem) return stop(`The patch was refused. ${problem}\n\nIt is in the files of this run, if you want to look at it.`);
   // The runner drops a result that contains a secret, and whatever runs in that job can declare any word to be one
-  if (CHECK === 'success' && !WITH) return stop('The tests ran, but their result got lost, so the patch was not proposed. It is in the files of this run.');
-  if (verdict(check) === 'broken') return stop(`The tests do not pass with the fix (${check.with}), so it was not proposed. The patch is in the files of this run.`);
+  if (CHECK === 'success' && !(WITHOUT && WITH && OLD)) return stop('The tests ran, but their result got lost, so the patch was not proposed. It is in the files of this run.');
+  if (WITH && WITH !== 'pass') return stop(`The tests do not pass with the fix (${check.with}), so it was not proposed. The patch is in the files of this run.`);
 
   const head = await startingPoint(repository, issue.base, git(['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim(), changes);
   const branch = await createBranch(repository, issue.branch, head);
@@ -129,7 +130,7 @@ async function main() {
     await commit(repository, branch, head, { headline, body: `${line(answer.cause, 600)}\n\nFixes ${issue.shortId}` }, contentOf(changes, cwd));
     const pull = await openPullRequest(repository, {
       title: headline, head: branch, base: issue.base, draft: DRAFT !== 'false', maintainer_can_modify: true,
-      body: body({ answer, issue, check, usage, run }),
+      body: body({ answer, issue, results: findings(check, sortOut(changes, TEST_COMMAND)), usage, run }),
     });
     output({ url: pull.html_url });
     summary(`### ${issue.shortId}: ${pull.html_url}\n\n${bill(usage)}`);

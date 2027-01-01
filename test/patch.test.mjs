@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
-import { apply, containerArguments, isTest, put } from '../scripts/check.mjs';
+import { apply, containerArguments, copyTo, isTest, sortOut, takeBack } from '../scripts/check.mjs';
 import { patchSince, tokensUsed } from '../scripts/pack.mjs';
 import { changesIn, contentOf } from '../scripts/propose.mjs';
 import { objection } from '../scripts/pull-request.mjs';
@@ -94,28 +94,69 @@ test('git refuses patches that leave the repository', () => {
   assert.ok(!existsSync(path.join(home, 'outside.txt')));
 });
 
-test('the check can take the fix out and leave its test in', () => {
-  const patch = workOf(() => { write('src/cart.js', 'fixed\n'); write('src/helper.js', 'helper\n'); rmSync(file('src/old.js')); write('test/cart.test.js', 'test one\ntest two\n'); });
+test('the check can take back the fix and leave its test, or the other way round', () => {
+  write('src/helper 1.js', 'one\n'); git('add', '-A'); git('commit', '-qm', 'second'); // "[1]" could also be read as a pattern
+  const setup = () => { write('generated.js', 'by the setup\n'); write('src/helper 1.js', 'changed by the setup\n'); };
+  const patch = workOf(() => {
+    write('src/cart.js', 'fixed\n'); write('src/helper [1].js', 'helper\n'); write('app/[id]/ä page.js', 'b\n'); rmSync(file('src/old.js'));
+    write('test/cart.test.js', 'test one\ntest two\n'); write('test/new.test.js', 'test three\n');
+  }, setup);
+  setup();
   execFileSync('touch', [file('src/cart.js')]); // a setup that touches files
-  const changes = apply(patch, repo);
-  put(changes, 'before');
-  assert.equal(readFileSync(file('src/cart.js'), 'utf8'), 'one\ntwo\nthree\n');
-  assert.ok(!existsSync(file('src/helper.js')) && existsSync(file('src/old.js')));
-  assert.equal(readFileSync(file('test/cart.test.js'), 'utf8'), 'test one\ntest two\n');
-  put(changes, 'after');
-  assert.equal(readFileSync(file('src/cart.js'), 'utf8'), 'fixed\n');
-  assert.ok(existsSync(file('src/helper.js')) && !existsSync(file('src/old.js')));
+  chmodSync(file('src/old.js'), 0o644);
+  const { fix, tests } = sortOut(apply(patch, repo));
+  const names = (list) => list.map(({ path: name, status }) => `${status} ${name}`).sort();
+  assert.deepEqual([fix, tests].map(names), [['A src/helper [1].js', 'D src/old.js', 'M app/[id]/ä page.js', 'M src/cart.js'], ['A test/new.test.js', 'M test/cart.test.js']]);
+  const copies = ['without', 'old'].map((name) => path.join(home, name));
+  for (const copy of copies) copyTo(copy, repo);
+  const read = (copy, name) => (existsSync(path.join(copy, name)) ? readFileSync(path.join(copy, name), 'utf8') : null);
+  const state = (copy) => Object.fromEntries(['src/cart.js', 'src/helper [1].js', 'app/[id]/ä page.js', 'src/old.js', 'test/cart.test.js', 'test/new.test.js', 'generated.js', 'src/helper 1.js'].map((name) => [name, read(copy, name)]));
+  const after = { 'src/cart.js': 'fixed\n', 'src/helper [1].js': 'helper\n', 'app/[id]/ä page.js': 'b\n', 'src/old.js': null, 'test/cart.test.js': 'test one\ntest two\n', 'test/new.test.js': 'test three\n', 'generated.js': 'by the setup\n', 'src/helper 1.js': 'changed by the setup\n' };
+  takeBack(fix, copies[0]);
+  assert.deepEqual(state(copies[0]), { ...after, 'src/cart.js': 'one\ntwo\nthree\n', 'src/helper [1].js': null, 'app/[id]/ä page.js': 'a\n', 'src/old.js': 'old\n' });
+  takeBack(tests, copies[1]);
+  assert.deepEqual(state(copies[1]), { ...after, 'test/cart.test.js': 'test one\n', 'test/new.test.js': null });
+  assert.deepEqual(state(repo), after, 'the repository itself stays as it is');
+});
+
+test('a program that is taken back can still be started', () => {
+  write('bin/run', 'one\n'); chmodSync(file('bin/run'), 0o755); git('add', '-A'); git('commit', '-qm', 'second');
+  const patch = workOf(() => rmSync(file('bin/run')));
+  takeBack(apply(patch, repo), repo);
+  assert.equal(statSync(file('bin/run')).mode & 0o777 & ~0o022, 0o755);
 });
 
 test('knows tests in many languages', () => {
-  for (const name of ['test/a.js', 'src/__tests__/a.tsx', 'src/a.test.ts', 'a_test.go', 'tests/unit/test_cart.py', 'app/test_x.py', 'spec/models/cart_spec.rb', 'src/test/java/CartTest.java', 'CartTests.cs', 'tests/fixtures/a.json', 'conftest.py']) assert.ok(isTest(name), name);
-  for (const name of ['src/cart.js', 'src/latest.ts', 'src/contest.py', 'src/attestation/a.go', 'docs/testing.md', 'src/Contest.java']) assert.ok(!isTest(name), name);
+  for (const name of [
+    'test/a.js', 'src/__tests__/a.tsx', 'src/a.test.ts', 'a_test.go', 'tests/unit/test_cart.py', 'app/test_x.py', 'spec/models/cart_spec.rb', 'src/test/java/CartTest.java', 'CartTests.cs', 'tests/fixtures/a.json', 'conftest.py',
+    'test.js', 'shop/tests.py', 'src/cart/tests.rs', 'src/cart.tests.ts', 'test-cart.mjs', 'src/cart.spec.tsx', 'src/app.e2e-spec.ts', 'e2e/login.e2e.ts', 'src/__snapshots__/a.tsx.snap', 'src/__mocks__/db.ts', 'Shop.Tests/PricingShould.cs',
+    'Tests/ShopTests/CartTests.swift', 'app/src/androidTest/java/A.kt', 'pkg/testdata/a.golden', 't/cart.t', 'features/cart.feature', 'cypress/support/commands.ts', 'cart_unittest.cc', 'jest.setup.js', 'src/setupTests.js', 'web/vitest.config.mts', 'ShopTests/Cart.swift', 'scripts/test.sh', 'bin/test', 'run-tests.sh', 'pytest.py', 'web-test-runner.config.mjs',
+    'unit-tests/cart.mjs', 'integration_tests/cart.py', 'e2e-tests/login.ts', 'unittests/cart.cc', 'test-utils/render.tsx', 'testutil/db.go', 'src/integrationTest/kotlin/A.kt', 'src/testing/a.js', 'src/mocks/handlers.ts', 'src/__fixtures__/a.json', 'jest.unit.config.js', 'web/cart.cy.ts',
+  ]) assert.ok(isTest(name), name);
+  for (const name of ['src/cart.js', 'src/latest.ts', 'src/contest.py', 'src/attestation/a.go', 'docs/testing.md', 'src/Contest.java', 'app/testimonials.py', 'src/features/cart.ts', 'locales/messages.cy.json', 'app/speed-test/page.tsx', 'src/abTest/index.ts', 'app/test-drive/page.tsx', 'api/spec.yaml', 'src/setup.js', 'src/jest.ts', 'src/protest.js', 'lib/test.md', 'src/contests/vote.py', 'scripts/test-data-import.py', 'src/latest/a.js', 'manage.py']) assert.ok(!isTest(name), name);
 });
 
-test('the tests run without network, and can only write to the repository', () => {
-  const args = containerArguments('npm test; echo $HOME', '/home/runner/work/a/a', 10, { HOME: '/home/runner' });
-  for (const needed of ['--network=none', '--read-only', '--cap-drop=ALL', '--volume=/home/runner/work/a/a/.git:/home/runner/work/a/a/.git:ro']) assert.ok(args.includes(needed), needed);
-  assert.deepEqual(args.filter((arg) => arg.startsWith('--volume') && !arg.endsWith(':ro')), ['--volume=/home/runner/work/a/a:/home/runner/work/a/a']);
+test('tells the fix from the tests', () => {
+  const sorted = (names, command) => Object.fromEntries(Object.entries(sortOut(names.map((name) => ({ path: name })), command)).map(([kind, files]) => [kind, files.map(({ path: name }) => name)]));
+  assert.deepEqual(sorted(['src/a.js', 'test/a.js', 'jest.config.js']), { fix: ['src/a.js'], tests: ['test/a.js', 'jest.config.js'] });
+  for (const command of ['bash scripts/check.sh', './scripts/check.sh --all', 'cd web && (sh "scripts/check.sh"; true)', 'RUN=scripts/check.sh make']) {
+    assert.deepEqual(sorted(['scripts/check.sh', 'web/scripts/check.sh', 'src/a.js', 'scripts/recheck.sh'], command), { fix: ['src/a.js', 'scripts/recheck.sh'], tests: ['scripts/check.sh', 'web/scripts/check.sh'] }, command);
+  }
+  assert.deepEqual(sorted(['tools/check', 'tools/check.py'], './tools/check'), { fix: ['tools/check.py'], tests: ['tools/check'] });
+  assert.deepEqual(sorted(['server.js', 'e2e/a.js'], 'node server.js & node --test e2e/'), { fix: ['server.js'], tests: ['e2e/a.js'] }, 'the application itself is no test');
+});
+
+test('stops if there is no room for a copy, but not because of a file that it may not read', () => {
+  write('secret', 'x\n'); chmodSync(file('secret'), 0o000);
+  copyTo(path.join(home, 'copy'), repo);
+  assert.ok(existsSync(path.join(home, 'copy', 'src/cart.js')));
+  assert.throws(() => copyTo('/dev/full', file('src/cart.js')), /could not be copied for the tests: No space left on device/);
+});
+
+test('the tests run without network, and can only write to a copy of the repository', () => {
+  const args = containerArguments({ image: 'i', command: 'npm test; echo $HOME', cwd: '/home/runner/work/a/a', copy: '/home/runner/work/_temp/x', minutes: 10, env: { HOME: '/home/runner' } });
+  for (const needed of ['--network=none', '--read-only', '--cap-drop=ALL', '--volume=/home/runner/work/_temp/x/.git:/home/runner/work/a/a/.git:ro']) assert.ok(args.includes(needed), needed);
+  assert.deepEqual(args.filter((arg) => arg.startsWith('--volume') && !arg.endsWith(':ro')), ['--volume=/home/runner/work/_temp/x:/home/runner/work/a/a']);
   assert.equal(args.at(-1), 'npm test; echo $HOME', 'one argument, so nothing outside of the container interprets it');
   const shell = args.slice(args.indexOf('/bin/bash'), -1);
   const ends = (command) => spawnSync(shell[0], [...shell.slice(1), command]).status;
@@ -124,7 +165,7 @@ test('the tests run without network, and can only write to the repository', () =
 
 test('the tests get what the setup prepared, but nothing that sounds like a secret', () => {
   const env = { PATH: '/bin', HOME: '/home/runner', DATABASE_URL: 'sqlite://x', JAVA_HOME: '/usr/lib/jvm/21', NPM_TOKEN: 'x', DB_SECRET: 'x', api_key: 'x', GITHUB_ENV: 'x', RUNNER_TEMP: 'x', ACTIONS_RUNTIME_URL: 'x', PATCH: 'x', TEST_COMMAND: 'x', TMPDIR: '/x', 'BASH_FUNC_x%%': '() { :; }' };
-  const passed = containerArguments('true', '/repo', 10, env).filter((arg) => arg.startsWith('--env=')).map((arg) => arg.slice(6));
+  const passed = containerArguments({ image: 'i', command: 'true', cwd: '/repo', copy: '/copy', minutes: 10, env }).filter((arg) => arg.startsWith('--env=')).map((arg) => arg.slice(6));
   assert.deepEqual(passed.sort(), ['CI=true', 'DATABASE_URL', 'HOME', 'JAVA_HOME', 'LANG=C.UTF-8', 'PATH'], 'names without a value, so it does not end up in the log');
 });
 

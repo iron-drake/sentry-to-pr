@@ -3,6 +3,7 @@
 //
 // The only job that can talk to Sentry. There is no AI in it, and it runs nothing from the application's repository.
 
+import { createHash } from 'node:crypto';
 import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { ApiError, fail, github, githubList, isMain, output, request, summary } from './common.mjs';
@@ -88,10 +89,11 @@ const readEvent = (id) =>
   });
 
 async function main() {
-  const { ISSUE, SENTRY_PROJECT, ALLOW_PUBLIC, PER_DAY, MAX_OPEN, GITHUB_REPOSITORY: name, GITHUB_RUN_ID } = process.env;
+  const { ISSUE, SENTRY_PROJECT, ALLOW_PUBLIC, PER_DAY, MAX_OPEN, SETUP, TEST_COMMAND, MINUTES, GITHUB_REPOSITORY: name, GITHUB_RUN_ID } = process.env;
   const wanted = ISSUE ? issueNumber(ISSUE) : null;
   if (ISSUE && !wanted) fail('"issue" has to be the number of a Sentry issue or its address.');
   if (!ISSUE && !SENTRY_PROJECT) fail('Give this either an "issue", or a "sentry-project" to look for one.');
+  if (Number(MINUTES) > 50) fail('"test-minutes" can be 50 at most, because the tests run up to three times in one job.');
   const force = process.env.FORCE === 'true' && Boolean(wanted); // or the search would take the same issue every time
 
   const repository = await github(`repos/${name}`);
@@ -101,6 +103,8 @@ async function main() {
   /** What earlier runs left under this name, but not what a pull request from a fork has put there. */
   const artifacts = async (artifact) =>
     (await githubList(`repos/${name}/actions/artifacts?name=${artifact}`, 'artifacts')).filter(({ workflow_run: run }) => run?.head_repository_id === repository.id);
+  // Somebody who starts this same run again wants another attempt
+  const earlier = async (artifact) => (await artifacts(artifact)).filter(({ workflow_run: run }) => String(run.id) !== GITHUB_RUN_ID);
 
   // Every start counts as paid, unless the same run left a note later that Codex could not even begin. The other way
   // round, an attempt that breaks off without a note would be paid again every hour.
@@ -108,23 +112,29 @@ async function main() {
   const isPaid = ({ workflow_run: run, created_at }) => !(notes.get(run.id) >= created_at);
 
   const [attempts, open] = await Promise.all([artifacts('sentry-attempt'), githubList(`repos/${name}/pulls?state=open`)]);
-  const wait = reasonToWait({ attempts: attempts.filter(isPaid), open, perDay: Number(PER_DAY || 10), maxOpen: Number(MAX_OPEN || 5) });
-  if (wait) {
+  const notNow = (reason) => {
     output({ go: false });
-    summary(`### Not now\n\n${wait}`);
+    summary(`### Not now\n\n${reason}`);
     // Somebody asked for this issue, and a green run would look as if it had been taken care of
-    return wanted ? fail(wait) : undefined;
-  }
+    return wanted ? fail(reason) : undefined;
+  };
+  const wait = reasonToWait({ attempts: attempts.filter(isPaid), open, perDay: Number(PER_DAY || 10), maxOpen: Number(MAX_OPEN || 5) });
+  if (wait) return notNow(wait);
 
   // All jobs work on this commit, even if somebody pushes in the meantime
   const { sha } = await github(`repos/${name}/commits/${encodeURIComponent(repository.default_branch)}`);
+  // Tests that fail by themselves need another commit, and not another try every hour. The note is only about this commit
+  // with these settings: there can be several applications in one repository, and somebody can try other settings on a branch
+  const red = `sentry-red-${createHash('sha256').update(JSON.stringify([sha, SENTRY_PROJECT, SETUP, TEST_COMMAND, MINUTES])).digest('hex').slice(0, 16)}`;
+  if (!force && (await earlier(red)).filter((note) => isRecent(note)).length >= 3) {
+    return notNow('The tests of the latest commit failed three times within 24 hours, although nothing was changed yet. So this waits for another commit, or until a day has passed. If they only failed by chance, start it by hand with an issue and "force". The tests then run once more, and Codex starts if they pass.');
+  }
   const tree = await github(`repos/${name}/git/trees/${sha}?recursive=1`);
   const files = tree.tree.filter(({ type }) => type === 'blob').map((file) => file.path);
 
   /** The issue with a report about it, or the reason why it is not worth an attempt. */
   async function look(id) {
-    // Somebody who starts this same run again wants another attempt
-    const starts = (await artifacts(`sentry-${id}`)).filter(({ workflow_run: run }) => String(run.id) !== GITHUB_RUN_ID);
+    const starts = await earlier(`sentry-${id}`);
     if (!force && starts.some(isPaid)) return { reason: 'It was tried before. Start it by hand with "force" to try again.' };
     if (!wanted && starts.filter((start) => isRecent(start)).length >= 3) return { reason: 'Codex could not begin with it three times within a day, so now it is the turn of the others.' };
     const [issue, event] = await Promise.all([sentry(`${id}/`), readEvent(id)]);
@@ -160,7 +170,7 @@ async function main() {
     });
     if (report) {
       writeBrief(issue, report, repository.default_branch);
-      output({ go: true, id, sha });
+      output({ go: true, id, sha, red });
       return summary(`### ${issue.shortId}: starting an attempt\n\nThe stack trace points to ${filesIn(report).map((file) => `\`${file}\``).join(', ') || 'no file of this repository'}.`);
     }
     passedOver.push(`- ${shortId}: ${reason}`);
@@ -177,7 +187,7 @@ function writeBrief(issue, report, base) {
   cpSync(path.join(root, 'scripts'), path.join(OUT, 'scripts'), { recursive: true });
   for (const file of ['answer.schema.json', 'codex.toml']) copyFileSync(path.join(root, file), path.join(OUT, file));
   const test = TEST_COMMAND // the first part is explained in the prompt
-    ? `Run the tests with \`unset $(compgen -e | grep -i proxy); ${TEST_COMMAND}\`. They have to pass, except for those that failed before you started.`
+    ? `Run the tests with \`unset $(compgen -e | grep -i proxy); ${TEST_COMMAND}\`. They have to pass. Before you started, all of them did, in a container on this machine. Your sandbox is stricter, so if one cannot run in it, leave that test alone and name it in "doubts". In the end, the tests as they are now run against your fix, too.`
     : 'There is no command for tests here, so say in "doubts" how the reviewer can verify the fix.';
   const prompt = readFileSync(path.join(root, 'prompt.md'), 'utf8').replace('{{test}}', () => test).replace('{{report}}', () => toText(report));
   writeFileSync(path.join(OUT, 'prompt.md'), prompt);

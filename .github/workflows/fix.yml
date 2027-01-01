@@ -4,7 +4,8 @@
 # and no way out. Where there are tokens and a network, there is no AI, and nothing that it wrote is started.
 #
 #   collect   reads the issue from Sentry        has the Sentry token      no AI, no code from the application
-#   fix       Codex changes the code             has the OpenAI key        behind a proxy. No network for the agent
+#   fix       Codex changes the code,            has the OpenAI key        behind a proxy. No network for the agent
+#             if the tests pass so far
 #   check     runs the tests                     has nothing               no network for the tests
 #   propose   opens the pull request             has a token that writes   no AI, starts nothing from the patch
 
@@ -42,11 +43,11 @@ on:
         type: string
         default: ""
       test:
-        description: Runs the tests. Has to work without network. Leave it empty to skip the check
+        description: Runs the tests. They have to pass without network before anything is changed. Leave it empty to skip the check
         type: string
         default: ""
       test-minutes:
-        description: How long the tests may take. They run twice, without and with the fix
+        description: How long the tests may take each time, 50 at most. They run once before Codex starts, and up to three times after that
         type: number
         default: 10
       model:
@@ -65,7 +66,7 @@ on:
         type: number
         default: 5
       force:
-        description: Try the given issue, even if it was tried before, looks like an outage, or has no file of this repository in its stack trace
+        description: Try the given issue, even if it was tried before, looks like an outage, or has no file of this repository in its stack trace, and even if the tests of this commit have failed three times
         type: boolean
         default: false
       protect:
@@ -116,6 +117,7 @@ jobs:
       go: ${{ steps.collect.outputs.go }}
       id: ${{ steps.collect.outputs.id }}
       sha: ${{ steps.collect.outputs.sha }}
+      red: ${{ steps.collect.outputs.red }}
       brief: ${{ steps.upload.outputs.artifact-id }}
     steps:
       # The scripts next to this workflow, in exactly the version that was called
@@ -132,7 +134,9 @@ jobs:
           PER_DAY: ${{ inputs.per-day }}
           MAX_OPEN: ${{ inputs.max-open }}
           ALLOW_PUBLIC: ${{ inputs.allow-public }}
+          SETUP: ${{ inputs.setup }}
           TEST_COMMAND: ${{ inputs.test }}
+          MINUTES: ${{ inputs.test-minutes }}
           SENTRY_URL: ${{ inputs.sentry-url }}
           SENTRY_ORG: ${{ inputs.sentry-org }}
           SENTRY_PROJECT: ${{ inputs.sentry-project }}
@@ -156,7 +160,7 @@ jobs:
     needs: collect
     if: needs.collect.outputs.go == 'true'
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120 # the tests and Codex have limits of their own
     cache-mode: read # otherwise this could leave something in the cache that a release picks up later
     permissions:
       contents: read
@@ -180,6 +184,23 @@ jobs:
           artifact-ids: ${{ needs.collect.outputs.brief }}
           path: ${{ runner.temp }}/brief
           merge-multiple: true
+      # Without tests that pass, nothing could tell whether the fix works, and Codex would be paid for nothing
+      - id: ready
+        name: Run the tests before anything is changed
+        if: inputs.test != ''
+        run: node "$RUNNER_TEMP/brief/scripts/ready.mjs"
+        env:
+          TEST_COMMAND: ${{ inputs.test }}
+          MINUTES: ${{ inputs.test-minutes }}
+      # After three of these for the same commit within a day, nothing starts until there is another commit or a day has passed
+      - if: failure() && steps.ready.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ needs.collect.outputs.red }}
+          path: ${{ runner.temp }}/brief/issue.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
       - id: before
         run: |
           mkdir -p ~/.codex "$RUNNER_TEMP/agent"
@@ -257,17 +278,19 @@ jobs:
     needs: [collect, fix]
     if: needs.fix.outputs.changed == 'true' && inputs.test != ''
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120 # the tests have a limit of their own
+    timeout-minutes: 180 # the tests have a limit of their own
     cache-mode: read # otherwise this could leave something in the cache that a release picks up later
     permissions:
       contents: read
     outputs:
       without: ${{ steps.check.outputs.without }}
       with: ${{ steps.check.outputs.with }}
+      old: ${{ steps.check.outputs.old }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.collect.outputs.sha }}
+          fetch-depth: 50 # as in the job before, so that the tests find the same
           persist-credentials: false
       - name: Set up the application
         if: inputs.setup != ''
@@ -326,6 +349,8 @@ jobs:
           CHECK: ${{ needs.check.result }}
           WITHOUT: ${{ needs.check.outputs.without }}
           WITH: ${{ needs.check.outputs.with }}
+          OLD: ${{ needs.check.outputs.old }}
+          TEST_COMMAND: ${{ inputs.test }}
           DRAFT: ${{ inputs.draft }}
           PROTECT: ${{ inputs.protect }}
           COPIED: ${{ job.workflow_repository == github.repository }}

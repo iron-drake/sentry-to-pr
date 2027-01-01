@@ -1,8 +1,8 @@
 # Sentry to PR
 
-An error shows up in Sentry. A few minutes later there is a draft pull request in the repository of the application, with a
-fix by [Codex](https://github.com/openai/codex-action) and, if possible, a test that fails without it. The pull request says
-what was tested. If there is none, the run says why.
+An error shows up in Sentry. About a quarter of an hour later there is a draft pull request in the repository of the
+application, with a fix by [Codex](https://github.com/openai/codex-action) and, if possible, a test that fails without it.
+The pull request says what was tested. If there is none, the run says why.
 
 So far this has only run on a demo project, with stand-ins for Sentry, GitHub and the model. The action by OpenAI, Codex and
 its sandbox were the real ones.
@@ -22,6 +22,19 @@ flowchart LR
 | `fix` | The OpenAI key, behind a proxy | The agent has no way out, no `sudo`, and cannot write to GitHub |
 | `check` | Nothing | The tests have no network, because an AI wrote some of them |
 | `propose` | A token that can write to GitHub | There is no AI in it, and it runs nothing from the patch |
+
+Your tests run up to four times, each time in a fresh copy of the repository and without network:
+
+1. **Before Codex starts, without any change.** If they fail, they could not tell whether a fix works. So the run ends
+   there, and OpenAI is not paid.
+2. **With the new test, but without the fix.** If they pass, the pull request says that they prove nothing.
+3. **With everything.** If they fail, there is no pull request.
+4. **With the fix, but with your tests as they were.** If they fail, the pull request warns you, because the agent may have
+   changed or switched off a test that was in its way.
+
+The workflow recognizes tests by the usual names, such as `cart.test.js`, `test_cart.py` or `jest.config.js`. Everything else
+counts as the fix, also a test inside of a source file, as in Rust. The pull request lists the files that were left out in the
+second and in the last run, so you can see if it was wrong.
 
 ## Set it up
 
@@ -85,8 +98,10 @@ About $0.60 to $0.80 for an attempt, as of January 2027. This comes from benchma
 - **OpenAI:** two benchmarks measured [$0.57](https://artificialanalysis.ai/agents/coding-agents/comparisons/claude-code-vs-codex)
   and [$0.69](https://cognition.com/frontiercode) per task for `gpt-6.2-sol` with medium effort, which is the default here. The
   pull request says what it was in your case.
-- **GitHub:** about nine cents in a private repository, if Codex works for eight minutes. Each job counts as at least one
-  minute, so a run that ends in the first job costs $0.002, and the schedule about $1.50 a month. Your plan includes $12 or
+- **GitHub:** about ten cents in a private repository, if Codex works for eight minutes and your tests need one. With tests
+  that need five, it is twice that. Each job counts as at least one minute, so a run that ends in the first job costs $0.002,
+  and the schedule about $1.50 a month. If your tests fail before Codex starts, you only pay for the minutes of `setup` and
+  the tests. With the schedule, that can happen three times a day, which makes $2 to $7 a month. Your plan includes $12 or
   more a month.
 - **The relay:** nothing, on Cloudflare's free plan.
 
@@ -106,7 +121,7 @@ All of them go under `with:` in your workflow. They are described in [`fix.yml`]
 | `sentry-url` | `https://sentry.io` | `https://de.sentry.io` for organizations in the EU, or your own server |
 | `setup` | | Installs what the tests need, for example `npm ci`. The only step with network |
 | `test` | | Runs the tests, for example `npm test`. Without it, nothing checks the fix |
-| `test-minutes` | `10` | How long the tests may take. They run twice |
+| `test-minutes` | `10` | How long the tests may take each time, 50 at most. They run up to four times |
 | `model`, `effort` | `gpt-6.2-sol`, `medium` | |
 | `per-day` | `10` | Attempts within 24 hours. Those that cost nothing do not count |
 | `max-open` | `5` | Starts nothing while this many pull requests of sentry-to-pr are open |
@@ -114,8 +129,9 @@ All of them go under `with:` in your workflow. They are described in [`fix.yml`]
 | `force` | `false` | Tries the given `issue`, even if it would leave it alone, for example because it was tried before. The two limits still count |
 | `allow-public` | `false` | See [below](#what-it-does-not-do) |
 
-**The tests have to work without network and with a read-only home folder.** A server that a test starts itself is fine. A
-database in a container is out of reach, so choose the tests that do not need one.
+**The tests have to pass without network and with a read-only home folder, before anything is changed.** If one of them fails
+anyway, leave it out in `test`, or Codex never starts. A server that a test starts itself is fine. A database in a container
+is out of reach, so choose the tests that do not need one.
 
 - **Python with uv:** `setup: pipx install uv && uv sync --locked` and `test: .venv/bin/pytest`, because `uv run` wants to
   write to its cache.
@@ -151,14 +167,19 @@ Each of these is a normal end, and the summary of the run says which one it was.
   the last 30 days, it looks like an outage of another service, or no file in the stack trace belongs to the repository.
   The last one often means that source maps are missing in Sentry.
 - **The agent gave up.** It is told to do that rather than guess.
-- **The patch was refused**, because it is too large (10 files or 400 lines), or changes files that take effect before
-  anybody has read them: CI, dependencies, Docker, settings with secrets, instructions for agents. The list is in
-  [`pull-request.mjs`](scripts/pull-request.mjs), and `protect` adds to it.
+- **The patch was refused**, because it is too large (10 files or 400 lines), deletes or renames a file of the tests, or
+  changes files that take effect before anybody has read them: CI, dependencies, Docker, settings with secrets, instructions
+  for agents. The list is in [`pull-request.mjs`](scripts/pull-request.mjs), and `protect` adds to it.
 - **The tests fail with the fix.**
 
-If a limit is reached (`per-day` or `max-open`), if `setup` fails, or if Codex cannot begin, for example because your key has
-no money left, the issue does not count as tried. The schedule comes back to it, if it still fits the search. Otherwise start
-it again yourself. Everything else counts, also an attempt that breaks off in the middle, so that no error is paid for twice.
+If a limit is reached (`per-day` or `max-open`), if `setup` fails, if the tests fail before anything is changed, or if Codex
+cannot begin, for example because your key has no money left, the issue does not count as tried. The schedule comes back to it,
+if it still fits the search. Otherwise start it again yourself. Everything else counts, also an attempt that breaks off in the
+middle, so that no error is paid for twice.
+
+If the tests fail three times within 24 hours on the same commit, nothing starts until there is another commit, or until a
+day has passed. If they only failed by chance, start it by hand with an issue and `force`. The tests then run once more, and
+Codex starts if they pass.
 
 The workflow remembers this in the files of its runs, for 30 days. After that, it tries an error again that is still
 unresolved and fits the search. If your repository or your organization keeps such files for a shorter time, it forgets sooner.

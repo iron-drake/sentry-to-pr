@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bill, body, line, objection, price, prose, readAnswer, title, verdict } from '../scripts/pull-request.mjs';
+import { bill, body, findings, line, objection, price, prose, readAnswer, title } from '../scripts/pull-request.mjs';
 
 const change = (path, more) => ({ path, status: 'M', mode: '100644', added: 3, deleted: 1, ...more });
 
@@ -16,11 +16,19 @@ test('files that work before anybody has read them are for people', () => {
     '.cursorrules', '.mcp.json', '.env', '.env.production', 'CODEOWNERS', 'netlify.toml', 'web/vercel.json', 'render.yaml', 'wrangler.jsonc', 'Procfile', '.drone.yml', 'appveyor.yml',
     'action.yml', 'Rakefile', 'noxfile.py', '.semaphore/semaphore.yml', '.gitea/workflows/ci.yml', 'Containerfile', '.pre-commit-config.yaml', 'lefthook.yml', '.yarn/releases/yarn-4.cjs', '.pnp.cjs',
     'ios/Podfile', 'Podfile.lock', 'Package.swift', 'build.sbt', 'project/plugins.sbt', 'environment.yml', 'flake.nix', 'conanfile.py', 'Jenkinsfile.release',
+    'src/node_modules/left-pad/index.js', '.cargo/config.toml', 'bunfig.toml',
   ]) assert.match(objection([change('src/a.ts'), change(path)]) ?? 'nothing', /only people/, path);
-  for (const path of ['src/github/client.ts', 'src/package.ts', 'docs/environment.md', 'src/makefile_parser.py', 'src/agents.ts', 'lib/gemfile.rb', 'src/env.ts', 'src/app.ts', 'src/now.js', 'src/action.ts', 'config/app.yml']) {
+  for (const path of ['src/github/client.ts', 'src/package.ts', 'docs/environment.md', 'src/makefile_parser.py', 'src/agents.ts', 'lib/gemfile.rb', 'src/env.ts', 'src/app.ts', 'src/now.js', 'src/action.ts', 'config/app.yml', 'jest.config.js']) {
     assert.equal(objection([change(path)]), null, path);
   }
   assert.match(objection([change('db/migrations/1.sql')], [/^db\/migrations\//]), /only people/);
+});
+
+test('a test may be changed, but not deleted', () => {
+  assert.equal(objection([change('src/a.ts'), change('test/a.test.ts', { added: 0, deleted: 40 })]), null, 'the check runs the old version, too');
+  for (const path of ['test/a.test.ts', 'src/__tests__/a.ts', 'pkg/a_test.go', 'tests/fixtures/cart.json', 'conftest.py', 'shop/tests.py', 'vitest.config.ts']) {
+    assert.match(objection([change('src/a.ts'), change(path, { status: 'D', mode: '000000', added: 0 })]) ?? 'nothing', /deletes tests/, path);
+  }
 });
 
 test('refuses links, programs, binary files and too much', () => {
@@ -40,14 +48,23 @@ test('reads any answer without failing', () => {
   assert.equal(readAnswer('{"fixed":true,"title":{"a":1}}').title, '');
 });
 
-test('says what the tests prove, and no more', () => {
-  assert.equal(verdict({ without: 'fail', with: 'pass' }), 'proven');
-  assert.equal(verdict({ without: 'pass', with: 'pass' }), 'passes');
-  assert.equal(verdict({ without: 'none', with: 'pass' }), 'untested');
-  assert.equal(verdict({ without: 'fail', with: 'fail' }), 'broken');
-  assert.equal(verdict({ without: 'fail', with: 'timeout' }), 'broken');
-  assert.equal(verdict({ without: 'timeout', with: 'pass' }), 'slow', 'out of time is not the same as a test that failed');
-  assert.equal(verdict({ without: '', with: '' }), 'unchecked');
+test('says what was run, and never claims more', () => {
+  const fix = [{ path: 'src/a.js', status: 'M', added: 4, deleted: 1 }, { path: 'src/b.js', status: 'A', added: 9, deleted: 0 }];
+  const tests = [{ path: 'test/a.js', status: 'M', added: 1, deleted: 12 }];
+  const say = (without, old, more) => findings({ without, with: 'pass', old }, { fix, tests, ...more });
+  const [FIX, TESTS] = ['`src/a.js` (+4 −1), `src/b.js` (new)', '`test/a.js` (+1 −12)'];
+  assert.equal(say('fail', 'pass'), `The tests **fail without the changes to ${FIX}, and pass with them**. New files were missing then, and that alone can make a test fail. All runs were on a fresh machine, not on the agent’s.\n\nWith the fix, they also pass without the changes to ${TESTS}.`);
+  assert.ok(say('fail', 'fail').includes(`\n\n**But with the fix, they fail without the changes to ${TESTS}.** An old test may not fit the fix`));
+  assert.ok(say('fail', 'timeout').includes(`\n\n**But with the fix, they did not end in time without the changes to ${TESTS}.**`));
+  assert.ok(say('pass', 'fail').startsWith(`The tests pass with this change. But **they also pass without the changes to ${FIX}**, so they prove nothing about the error.`));
+  assert.ok(say('pass', 'fail').includes('**But with the fix, they fail'), 'one does not hide the other');
+  assert.ok(say('timeout', 'pass').includes(`**Without the changes to ${FIX}, they did not end in time.**`), 'out of time is not the same as a test that failed');
+  assert.ok(!say('fail', 'pass', { fix: fix.slice(0, 1) }).includes('New files'));
+  assert.equal(say('none', 'none', { tests: [] }), 'The tests pass with this change. **No new test was found for the error.** All runs were on a fresh machine, not on the agent’s.');
+  assert.match(say('none', 'fail'), /No new test was found[^]*\*\*But with the fix, they fail/, 'only a setting of the tests was changed');
+  assert.equal(say('none', 'none', { fix: [] }), `The tests pass with this change. But **every changed file looks like a part of the tests**, so they could not run without the fix: ${TESTS}.`);
+  assert.equal(findings({ without: '', with: '', old: '' }, { fix, tests }), '**Nothing was tested**, because this workflow has no command for tests.');
+  assert.ok(say('fail', 'pass', { tests: [{ path: 'test/`@boss` [x](y).js', status: 'A' }] }).includes("`test/'@boss' [x](y).js` (new)"), 'a name is only a name');
 });
 
 test('calculates the price like the price list', () => {
@@ -67,10 +84,10 @@ test('the title and the commit are one harmless line', () => {
 test('the text has the link that Sentry looks for, and the results', () => {
   const text = body({
     answer: { cause: 'An empty cart', change: 'Return early', doubts: '' }, issue: { shortId: 'SHOP-1', url: 'https://acme.sentry.io/issues/1/', count: '14', userCount: 9, firstSeen: '2026-12-30T10:00:00Z' },
-    check: { without: 'fail', with: 'pass' }, usage: { model: 'gpt-6.2-sol', tokens: null }, run: 'https://github.com/a/b/actions/runs/1',
+    results: 'What was run', usage: { model: 'gpt-6.2-sol', tokens: null }, run: 'https://github.com/a/b/actions/runs/1',
   });
   assert.match(text, /^Fixes SHOP-1\n/);
-  assert.match(text, /fails without the fix and passes with it/);
+  assert.match(text, /\n\nWhat was run\n\n/);
   assert.match(text, /seen 14 times by 9 users, first on 2026-12-30/);
   assert.ok(!text.includes('To check'));
 });

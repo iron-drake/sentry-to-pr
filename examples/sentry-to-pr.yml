@@ -38,7 +38,7 @@ jobs:
       sentry-project: storefront
       sentry-environment: production # as Sentry calls it. Next.js on Vercel, for example, may send vercel-production
       setup: npm ci
-      test: npm test
+      test: npm test # has to pass without network before anything is changed
     secrets:
       sentry-token: ${{ secrets.SENTRY_TOKEN }}
       openai-key: ${{ secrets.OPENAI_API_KEY }}
