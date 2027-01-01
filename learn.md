@@ -10,22 +10,23 @@ like this one.
 Installs everything that the tests need. It runs directly on the machine, in the folder of the repository, with network and with
 `sudo`. Write it in any case, even if there is nothing to install. It may take 30 minutes.
 
-- Use the versions that the project asks for, and its lock files.
+- Use the versions that the project asks for, and its lock files. If its files name different versions, take those of the CI.
 - The machine is new every time. So whatever you install by hand while you try things has to be in this script, too.
 - Only files are left of it: no variables, no PATH, and no programs that go on running.
-- Pull and build all Docker images that the tests need. Later there is no network for that. Get every image by its name that a
-  Dockerfile mentions, also in `# syntax=` and `COPY --from=`, or it cannot be built again.
+- Pull and build all Docker images that the tests need, with `--quiet`. Later there is no network for that. Get every image by its
+  name that a Dockerfile mentions, also in `# syntax=` and `COPY --from=`, or it cannot be built again.
 - If private packages need a token, it is in `$SETUP_TOKEN`. Do not write it to a file or into an image. Files in which it is
   found after setup.sh are deleted, such as `~/.npmrc` or the one of a login.
 
 # test.sh
 
-Runs the tests, in the folder of the repository, in a closed box: a container without network and without `sudo`.
+Runs the tests, but not the linters, limits for the coverage or other steps of the CI. It runs in the folder of the repository,
+in a closed box: a container without network and without `sudo`.
 
 - It sees what setup.sh has left in the repository, the home folder, /usr, /etc and /opt. The first two are copies, so every run
   starts with the same state. The others are read-only, and /tmp and /var are empty.
 - Start the services that the tests need in this script, also those that the CI lists under `services:`. Wait until they are
-  ready, for example with `docker compose up --detach --wait`.
+  ready. `docker compose up --detach --wait` only does that for services with a healthcheck. Ask the others yourself, in a loop.
 - Docker works there as soon as setup.sh has pulled or built an image, with everything that it has left: images, named volumes
   and containers, which have to be started again. The ports of containers are on localhost.
   `privileged` and `network_mode: host` do not work, and containers only see files of the repository and of /tmp. In them, the

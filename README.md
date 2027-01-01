@@ -46,7 +46,7 @@ not cause thirty attempts. What it looks for is up to you, see `search` in the [
 flowchart LR
   S([Sentry]) -- number of the issue --> C
   subgraph G [GitHub Actions, one machine per job]
-    C[collect<br>reads the issue] --> L[learn, the first time<br>Codex finds out how the tests run] --> F[fix<br>Codex changes the code] --> K[check<br>runs the tests] --> P[propose<br>opens the pull request]
+    C[collect<br>reads the issue] --> L[learn, about once a month<br>Codex finds out how the tests run] --> F[fix<br>Codex changes the code] --> K[check<br>runs the tests] --> P[propose<br>opens the pull request]
   end
   P --> D([Draft pull request])
 ```
@@ -97,7 +97,9 @@ working, it repairs them in the next run.
 - **Several applications in one repository:** give each one a copy of the workflow with its own `sentry-project`. The schedule
   and the relay can handle that, a GitHub issue always starts `sentry-to-pr.yml`. The two limits count for all of them together.
 
-How often Codex finds the way, I have not measured yet.
+How often Codex finds the way, I have not measured yet. In a trial, Claude took its place, and both projects worked:
+[one in Node.js](https://github.com/hagopj13/node-express-boilerplate) with MongoDB, and the backend of
+[one in Python](https://github.com/fastapi/full-stack-fastapi-template) with PostgreSQL. It took about eight minutes for each.
 
 ## What it costs
 
@@ -116,7 +118,7 @@ About $0.60 to $0.80 for an attempt, as of January 2027. This comes from benchma
 - **The relay:** nothing, on Cloudflare's free plan.
 
 If you pay for Sentry anyway and do not need Codex, look at [`examples/seer.yml`](examples/seer.yml) first. It asks Sentry's own
-agent to do the same, for about $1.35 a fix, and it is a single file.
+agent to do the same, for about $1.30 a fix, and it is a single file.
 
 ## When there is no pull request
 
@@ -171,15 +173,14 @@ So this assumes that the agent does whatever the report says.
 
 [A test](test/hijack) plays exactly that: a stand-in for the model that obeys the attacker. It tries to read secrets, reach
 the network, become root, use Docker, talk to processes outside of the sandbox, and leave programs behind that start later. In
-an ordinary step of a job, all 14 attacks work. With Codex as it comes, three of them still do. Here, none does, neither in the
-sandbox of Codex nor in the box for the tests. The test runs with every push and needs no key. These are the three:
+an ordinary step of a job, all 14 attacks work. With Codex as it comes, two of them still do, and a third one can work later.
+Here, none does, neither in the sandbox of Codex nor in the box for the tests. The test runs with every push and needs no key.
+These are the three:
 
 - The agent sees every variable of the job, also those with a secret. Here, names with KEY, SECRET or TOKEN are hidden.
 - It can write to `/tmp`, where GitHub's runner keeps debug pipes. [Researchers got out of the sandbox through
   them](https://depi.security/blog/20261111-backdooring-codex/). Here, it gets a folder of its own.
-- The settings of a repository can name programs that git starts, and the agent can put a repository of its own into a
-  subfolder. Whoever runs git there next starts them, outside of the sandbox. `actions/checkout`, for example, runs git there
-  when it cleans up at the end of a job. So the job `fix` does not use that action, and git makes the patch in the box.
+- The third one may concern other workflows as well, so it is not described here. In this one it is closed.
 
 In one point this is not stricter but different: Codex blocks so much of the network that many ordinary programs hang or fail,
 also those that only use a port on the same machine. Here, the commands get a network of their own with a proxy that refuses

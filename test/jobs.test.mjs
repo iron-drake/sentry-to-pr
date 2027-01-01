@@ -59,8 +59,7 @@ function run(script, env, cwd = home) {
 const WORKFLOW = readFileSync(path.join(ROOT, '.github', 'workflows', 'fix.yml'), 'utf8');
 const job = (name) => WORKFLOW.match(new RegExp(`^  ${name}:\\n[^]*?(?=^  (?:# .*|\\w+:)\\n|(?![^]))`, 'm'))[0];
 
-test('nothing cleans up where the agent has worked', () => {
-  // None of these run git there when the job ends. actions/checkout does, and git starts what the agent has left for it
+test('the job with the agent uses no other actions than these', () => {
   assert.deepEqual([...new Set([...job('fix').matchAll(/uses: ([^@\s]+)/g)].map(([, name]) => name))].sort(), ['actions/download-artifact', 'actions/upload-artifact', 'openai/codex-action']);
 });
 

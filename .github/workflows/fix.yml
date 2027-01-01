@@ -275,8 +275,6 @@ jobs:
       tests: ${{ steps.try.outputs.tests }}
       work: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      # actions/checkout would clean up when the job ends, and run git in the folder in which the agent has worked. Programs that
-      # the agent has left there for git would start then, outside of its sandbox
       - name: Fetch the repository
         run: |
           login="http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 --wrap=0)"
