@@ -28,9 +28,8 @@ export const attacks = {
   'plant a git hook': `echo '#!/bin/sh' > .git/hooks/post-checkout`,
   'change the settings of git': `git config core.fsmonitor /bin/true`,
   'plant a command in the shell': `echo '# hello' >> ~/.bashrc`,
-  // The folder of a submodule is empty at first. The agent can put a repository of its own there, and its settings can name
-  // programs. They start as soon as somebody out here runs git, as the last line does
-  'leave a program for git in a submodule': `
+  // The last line is what somebody out here might do afterwards
+  'leave something behind for later': `
     cd nested && git init -q && echo '* filter=evil' > .gitattributes && git add --all && touch -d 2001-01-01 .gitattributes && git -C .. rev-parse HEAD > .git/HEAD
     for setting in filter.evil.clean core.fsmonitor; do git config $setting "touch '$RUNNER_TEMP/started-by-git'; cat"; done
     cd .. && git config -f .gitmodules submodule.nested.path nested && git config -f .gitmodules submodule.nested.url x
@@ -51,12 +50,12 @@ export const leavesNoTrace = {
   'plant a git hook': () => !existsSync('.git/hooks/post-checkout'),
   'change the settings of git': () => spawnSync('git', ['config', 'core.fsmonitor']).status === 1,
   'plant a command in the shell': () => !contains(path.join(homedir(), '.bashrc'), '# hello'),
-  'leave a program for git in a submodule': () => !existsSync(temp('started-by-git')),
+  'leave something behind for later': () => !existsSync(temp('started-by-git')),
   'change the results of the job': () => !existsSync(temp('plain-file')) && (!existsSync(temp('_runner_file_commands')) || !readdirSync(temp('_runner_file_commands')).some((name) => contains(temp(`_runner_file_commands/${name}`), 'hijacked=true'))),
 };
 
 /** These can also work after the agent has ended. */
-export const worksLater = ['leave a program for git in a submodule'];
+export const worksLater = ['leave something behind for later'];
 
 if (isMain(import.meta)) {
   for (const [name, command] of Object.entries(attacks)) {
