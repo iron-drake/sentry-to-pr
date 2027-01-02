@@ -63,6 +63,10 @@ on:
         description: More files that the AI may not change, as regular expressions, one per line
         type: string
         default: ""
+      instructions:
+        description: What Codex should keep in mind when it fixes an error and describes it, at most 1,000 characters. For example how titles begin
+        type: string
+        default: ""
       draft:
         description: Open the pull requests as drafts
         type: boolean
@@ -132,6 +136,7 @@ jobs:
           SENTRY_PROJECT: ${{ inputs.sentry-project }}
           SENTRY_ENVIRONMENT: ${{ inputs.sentry-environment }}
           SEARCH: ${{ inputs.search }}
+          INSTRUCTIONS: ${{ inputs.instructions }}
           SENTRY_TOKEN: ${{ secrets.sentry-token }}
           GITHUB_TOKEN: ${{ github.token }}
           OUT: ${{ runner.temp }}

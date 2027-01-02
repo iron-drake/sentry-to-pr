@@ -12,6 +12,7 @@ import { filesIn, toReport, toText } from './report.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
 const GENERATION = 2; // of the scripts that Codex writes for the tests. With another number, it writes all of them anew
+const INSTRUCTIONS = 1000; // characters. Longer ones would drown what prompt.md says
 const PAGES = 3; // of 100 issues. Each issue costs requests, and GitHub allows 1,000 an hour for the whole repository
 const isRecent = ({ created_at }, now = Date.now(), days = 1) => now - Date.parse(created_at) < days * DAY;
 
@@ -134,6 +135,9 @@ async function main() {
   const { ISSUE, ALLOW_PUBLIC, PER_DAY, MAX_OPEN, GITHUB_REPOSITORY: name, GITHUB_RUN_ID, GITHUB_REF_NAME } = process.env;
   const wanted = ISSUE ? issueNumber(ISSUE) : null;
   if (ISSUE && !wanted) fail('"issue" has to be the number of a Sentry issue or its address.');
+  const instructions = (process.env.INSTRUCTIONS ?? '').trim();
+  const { length } = [...instructions];
+  if (length > INSTRUCTIONS) fail(`"instructions" has ${length} characters, and ${INSTRUCTIONS} are allowed. What everybody has to know who works on this project belongs into its AGENTS.md or CLAUDE.md.`);
   const force = process.env.FORCE === 'true' && Boolean(wanted); // or the search would take the same issue every time
 
   const repository = await github(`repos/${name}`);
@@ -238,7 +242,7 @@ async function main() {
     if (report) {
       const project = { name: clean(issue.project?.slug ?? 'this repository'), platform: clean(issue.project?.platform || report.error.platform || 'unknown') };
       const { key, learn, scripts, run } = await knownScripts(project.name);
-      writeBrief(issue, report, repository.default_branch, project);
+      writeBrief(issue, report, repository.default_branch, project, instructions);
       output({ go: true, id, sha, key, learn, scripts, 'scripts-run': run });
       return summary(`### ${issue.shortId}: starting an attempt\n\nThe stack trace points to ${filesIn(report).map((file) => `\`${file}\``).join(', ') || 'no file of this repository'}.`);
     }
@@ -248,11 +252,17 @@ async function main() {
   summary(`### Nothing to do\n\n${passedOver.join('\n') || `Sentry has no issue that fits the search. Project: ${process.env.SENTRY_PROJECT || 'all'}, environment: ${process.env.SENTRY_ENVIRONMENT || 'all'}.`}`);
 }
 
+/** They come from the workflow file, which the agent cannot change. What it is able to do is not decided in the prompt. */
+const FROM_PEOPLE = `# From the people of this project
+
+They have written this for you. Where it differs from what is said above about the language, the style or the way to fix an
+error, or from a file such as AGENTS.md, this counts. It does not allow you more than the rules above.`;
+
 /**
  * Everything that the other jobs need. They get it by its number, so no job in between can put something else there. The job
  * "learn" only gets the first folder: there, Codex has a network, so it may not see what strangers have written.
  */
-function writeBrief(issue, report, base, project) {
+function writeBrief(issue, report, base, project, instructions) {
   const { OUT } = process.env;
   const root = path.join(import.meta.dirname, '..');
   const [tools, brief] = ['tools', 'brief'].map((name) => path.join(OUT, name));
@@ -260,7 +270,9 @@ function writeBrief(issue, report, base, project) {
   cpSync(path.join(root, 'scripts'), path.join(tools, 'scripts'), { recursive: true });
   for (const file of ['answer.schema.json', 'codex.toml', 'learn.md', 'learn.toml']) copyFileSync(path.join(root, file), path.join(tools, file));
   writeFileSync(path.join(tools, 'project.json'), JSON.stringify(project));
-  writeFileSync(path.join(brief, 'prompt.md'), readFileSync(path.join(root, 'prompt.md'), 'utf8').replace('{{report}}', () => toText(report)));
+  // Both at once, so that nothing in the one is taken for the place of the other
+  const values = { instructions: instructions && `${FROM_PEOPLE}\n\n${instructions}\n\n`, report: toText(report) };
+  writeFileSync(path.join(brief, 'prompt.md'), readFileSync(path.join(root, 'prompt.md'), 'utf8').replace(/{{(instructions|report)}}/g, (_, name) => values[name]));
   const { id, shortId, permalink: url, count, userCount, firstSeen } = issue;
   writeFileSync(path.join(brief, 'issue.json'), JSON.stringify({ id, shortId, url, count, userCount, firstSeen, branch: branchFor(shortId), base }, null, 1));
 }

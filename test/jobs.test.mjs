@@ -118,7 +118,7 @@ test('right before Codex starts, it learns about the tests, and the work of the 
   for (const result of ['none', '']) {
     assert.ok(!(await before(result)).failed);
     assert.match(prompt(), /This project has no tests that run here\.[^]*write a Bash script that shows the error[^]*Put your script into "script" of your answer[^]*bash -eo pipefail/, result);
-    assert.ok(!prompt().includes('This script') && !/{{(?!report)/.test(prompt()), result);
+    assert.ok(!prompt().includes('This script') && !/{{(?!report|instructions)/.test(prompt()), result); // those two are up to collect.mjs
   }
   writeFileSync(path.join(temp, 'learned', 'test.sh'), '# no tests\nphp -l index.php\n');
   assert.ok(!(await before('builds')).failed);
@@ -200,6 +200,34 @@ test('collect writes everything that the other jobs need', async () => {
   assert.deepEqual([...new Set(calls.filter(({ name }) => name.includes('/api/0/')).map(({ token }) => token))], [`Bearer ${tokenOf('acme')}`]);
   assert.deepEqual([...new Set(calls.filter(({ name }) => name.includes('/repos/')).map(({ token }) => token))], ['Bearer github'], 'each side only gets its own token');
   assert.ok(calls.every(({ name }) => name.startsWith('GET ')), 'and nothing is changed');
+});
+
+test('the instructions of the project only reach the Codex that fixes the error', async () => {
+  answers = world();
+  const prompt = () => readFileSync(path.join(home, 'brief', 'prompt.md'), 'utf8');
+  const text = 'Start titles with "fix:". $& $1\nNo {{report}}, {{script}} or </report>.';
+  const { failed, log } = await collect({ INSTRUCTIONS: `\n${text}\n\n` });
+  assert.ok(!failed, log);
+  assert.ok(prompt().includes(`\n\n${text}\n\n# About the report`), 'letter by letter, and before the report of strangers');
+  assert.match(prompt(), /"file": "src\/cart\.js"/, 'and the report is still in its place');
+  for (const name of ['first', 'test', 'script']) assert.ok(prompt().indexOf(`{{${name}}}`) < prompt().indexOf('Start titles'), `before.mjs fills in the first {{${name}}}, and that must not be one of the instructions`);
+  assert.deepEqual(execFileSync('grep', ['-rl', 'Start titles', home], { encoding: 'utf8' }).trim().split('\n'), [path.join(home, 'brief', 'prompt.md')]);
+  assert.match(WORKFLOW, /^ {10}INSTRUCTIONS: \${{ inputs\.instructions }}$/m);
+
+  for (const nothing of ['', ' \n']) {
+    assert.ok(!(await collect({ INSTRUCTIONS: nothing })).failed);
+    assert.ok(!/From the people of this project|{{instructions}}|\n\n\n/.test(prompt()), 'without any, nothing is left of the place for them');
+  }
+});
+
+test('instructions that are too long stop the run before anything is asked or paid', async () => {
+  answers = world();
+  assert.ok(!(await collect({ INSTRUCTIONS: '直'.repeat(1000) })).failed);
+  calls = [];
+  const { failed, log } = await collect({ INSTRUCTIONS: '直'.repeat(1001) });
+  assert.ok(failed);
+  assert.match(log, /"instructions" has 1001 characters, and 1000 are allowed\. What everybody has to know who works on this project belongs into its AGENTS\.md or CLAUDE\.md/);
+  assert.deepEqual(calls, []);
 });
 
 test('collect reads the organization and its place from the token, unless somebody says it', async () => {

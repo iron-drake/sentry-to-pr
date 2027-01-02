@@ -204,12 +204,29 @@ You need none of them. They go under `with:` in your workflow, and [`fix.yml`](.
 | `per-day` | `10` | Attempts within 24 hours. Those that cost nothing do not count |
 | `max-open` | `5` | Starts nothing while this many pull requests of sentry-to-pr are open |
 | `draft` | `true` | Opens the pull requests as drafts |
+| `instructions` | | What Codex should keep in mind, see [below](#your-own-instructions) |
 | `protect` | | More files that the AI may not change, as regular expressions, one per line |
 | `force` | `false` | Tries the given `issue`, even if it would leave it alone, for example because it was tried before. The two limits still count |
 | `allow-public` | `false` | See [below](#what-it-does-not-do) |
 | `runner` | `ubuntu-latest` | See [below](#what-it-does-not-do) |
 | `sentry-org`, `sentry-url` | What the token says | Only for tokens that do not belong to a service account |
 | `openai-url` | OpenAI | Another endpoint for the same API, such as the one of Azure |
+
+### Your own instructions
+
+Codex reads your `AGENTS.md` or `CLAUDE.md` anyway, and that is the place for everything that people have to know as well. What only
+concerns these pull requests goes here, in at most 1,000 characters:
+
+```yaml
+    with:
+      instructions: |
+        Start titles with "fix:".
+        If ordinary visitors can run into the error, show them what they can do next, and not a 404.
+```
+
+Codex sees this when it fixes an error, and not while it gets to know your tests. So it does not learn them again when you change
+this. It will mostly follow it, but nothing enforces that. The name of the branch and the number of the issue at the end of the
+title stay as they are, and so do the limits and the protected files.
 
 ## What protects you, and what does not
 
