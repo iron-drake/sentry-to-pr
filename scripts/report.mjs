@@ -81,11 +81,18 @@ const segments = (path) =>
     .split('/')
     .filter((part) => part && part !== '.' && part !== '..' && part !== '~');
 
+/** A full path on a computer: /app/cart.py, C:\app\cart.js, file:///app/cart.js. Not webpack:/// or the address of a page. */
+const FULL_PATH = /^(?:\/(?!\/)|file:\/\/\/|[a-z]:[\\/])/i;
+
 /**
  * Knows the files of the repository and finds the one that a stack trace means, however the path was written. Gives back
  * a list, because in a repository with several services two files can fit.
+ *
+ * `onServer`: the full paths in the same report. A framework can have a db/table.php like the repository, and one path
+ * alone does not tell them apart, because on the server the folders above may have any name. But if another path ends
+ * with a complete path of the repository, what stands before it is the folder where the repository is on the server.
  */
-export function fileFinder(paths) {
+export function fileFinder(paths, onServer = []) {
   const byName = new Map();
   for (const path of paths) {
     const parts = path.split('/');
@@ -94,23 +101,49 @@ export function fileFinder(paths) {
     byName.get(name).push({ path, parts });
   }
 
-  return function find(...candidates) {
+  /** The files that share the longest end with a path, out of those where `enough` accepts its length. */
+  function closest(wanted, enough) {
+    let best = [];
+    let length = 0;
+    for (const file of byName.get(wanted.at(-1)) ?? []) {
+      let same = 0;
+      while (same < wanted.length && same < file.parts.length && wanted.at(-1 - same) === file.parts.at(-1 - same)) same += 1;
+      if (!enough(same, file)) continue;
+      if (same > length) [best, length] = [[file], same];
+      else if (same === length) best.push(file);
+    }
+    return { best, length };
+  }
+
+  const complete = (same, file) => same === file.parts.length;
+  // Either path has to end with the whole other one, or they share at least a folder and the name
+  const similar = (wanted) => (same, file) => same >= 2 || same === wanted.length || complete(same, file);
+
+  const roots = onServer.filter((path) => typeof path === 'string' && FULL_PATH.test(path)).map(segments).flatMap((wanted) => {
+    const { best, length } = closest(wanted, similar(wanted));
+    // A name alone, such as index.php, is in many folders and says nothing
+    return best.length === 1 && length >= 2 && complete(length, best[0]) ? [wanted.slice(0, -length)] : [];
+  });
+
+  /**
+   * Once a folder of the repository is known, everything that follows it has to fit. It may still be the end of a longer
+   * path, because a part of the repository can lie higher on the server: backend/cart.py as /app/cart.py.
+   */
+  const inRoot = (wanted) => {
+    const inside = roots.filter((root) => root.every((part, index) => part === wanted[index]));
+    return (same, file) => complete(same, file) || inside.some((root) => same >= wanted.length - root.length);
+  };
+
+  return function find(fullPath, ...others) {
     let several = [];
-    for (const candidate of candidates) {
+    for (const candidate of [fullPath, ...others]) {
       if (typeof candidate !== 'string' || !candidate) continue;
       const wanted = segments(candidate);
-      let best = [];
-      let length = 0;
-      for (const file of byName.get(wanted.at(-1)) ?? []) {
-        let same = 0;
-        while (same < wanted.length && same < file.parts.length && wanted.at(-1 - same) === file.parts.at(-1 - same)) same += 1;
-        // Either path has to end with the whole other one, or they share at least a folder and the name
-        if (same < 2 && same !== wanted.length && same !== file.parts.length) continue;
-        if (same > length) [best, length] = [[file.path], same];
-        else if (same === length) best.push(file.path);
-      }
-      if (best.length === 1) return best;
-      if (!several.length) several = best;
+      const strict = roots.length > 0 && candidate === fullPath && FULL_PATH.test(fullPath);
+      const files = closest(wanted, strict ? inRoot(wanted) : similar(wanted)).best.map(({ path }) => path);
+      // If the full path is of another program, the shorter ways to write it only look more like ours
+      if (files.length === 1 || (strict && !files.length)) return files;
+      if (!several.length) several = files;
     }
     return several;
   };
@@ -145,14 +178,14 @@ function toFrame(frame, own, find) {
 }
 
 /** Our own frames, and what happened in a library after the last of them, because that is where the error was raised. */
-function toFrames(frames, find) {
+function choose(frames) {
   const inLibrary = (frame) => LIBRARY.test(`${frame.absPath ?? ''} ${frame.filename ?? ''}`.replaceAll('\\', '/'));
   // Some SDKs mark nothing as the application's own. Then everything outside of the usual library folders counts.
   const marked = frames.some((frame) => frame.inApp);
   const isOwn = (frame) => (marked ? frame.inApp : true) && !inLibrary(frame);
   const lastOwn = frames.findLastIndex(isOwn);
   const shown = frames.filter((frame, index) => isOwn(frame) || index > lastOwn).slice(lastOwn < 0 ? -5 : -LIMITS.frames);
-  return { frames: shown.map((frame) => toFrame(frame, isOwn(frame), find)), left_out: frames.length - shown.length };
+  return { shown: shown.map((frame) => ({ frame, own: isOwn(frame) })), left_out: frames.length - shown.length };
 }
 
 const entry = (event, type) => event.entries?.find((item) => item.type === type)?.data;
@@ -171,12 +204,16 @@ function pathOnly(address) {
 
 /** `paths`: every file of the repository. */
 export function toReport(issue, event, paths) {
-  const find = fileFinder(paths);
-  const exceptions = (entry(event, 'exception')?.values ?? []).filter(Boolean).map((exception) => ({
+  const raised = (entry(event, 'exception')?.values ?? []).filter(Boolean).map((exception) => ({ exception, ...choose(exception.stacktrace?.frames ?? []) }));
+  // Only from frames that are in the report: whatever makes the search stricter is then a file in the report itself, so
+  // this can never be the reason why a report has no file at all
+  const find = fileFinder(paths, raised.flatMap(({ shown }) => shown.filter(({ own }) => own).map(({ frame }) => frame.absPath)));
+  const exceptions = raised.map(({ exception, shown, left_out }) => ({
     type: clean(exception.type, 100),
     message: masked(exception.value, LIMITS.message),
     handled: exception.mechanism?.handled ?? null,
-    ...toFrames(exception.stacktrace?.frames ?? [], find),
+    frames: shown.map(({ frame, own }) => toFrame(frame, own, find)),
+    left_out,
   }));
   const request = entry(event, 'request');
   const breadcrumbs = (entry(event, 'breadcrumbs')?.values ?? []).filter(Boolean).slice(-LIMITS.breadcrumbs).map(toBreadcrumb);
