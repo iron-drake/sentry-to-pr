@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fail, isMain, output } from './common.mjs';
+import { readAnswer } from './pull-request.mjs';
 
 // No helper programs that somebody could have configured in the repository in the meantime
 const GIT = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.quotePath=false'];
@@ -59,7 +60,7 @@ async function main() {
   const patch = await readPatch('last-patch', BEFORE);
   writeFileSync(path.join(OUT, 'fix.patch'), patch);
   writeFileSync(path.join(OUT, 'answer.json'), ANSWER || '{}');
-  output({ changed: patch.length > 0 });
+  output({ changed: patch.length > 0, script: Boolean(readAnswer(ANSWER).script) });
 }
 
 if (isMain(import.meta)) {

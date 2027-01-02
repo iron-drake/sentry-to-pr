@@ -11,6 +11,7 @@ import { ApiError, fail, github, githubList, isMain, output, request, summary } 
 import { filesIn, toReport, toText } from './report.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
+const GENERATION = 2; // of the scripts that Codex writes for the tests. With another number, it writes all of them anew
 const PAGES = 3; // of 100 issues. Each issue costs requests, and GitHub allows 1,000 an hour for the whole repository
 const isRecent = ({ created_at }, now = Date.now(), days = 1) => now - Date.parse(created_at) < days * DAY;
 
@@ -70,7 +71,8 @@ export function fromToken(token) {
   } catch { return {}; }
 }
 
-async function sentry(place, options) {
+/** Asks Sentry about the issues of the organization. */
+export async function sentry(place, options) {
   const { SENTRY_URL, SENTRY_ORG, SENTRY_TOKEN } = process.env;
   const known = fromToken(SENTRY_TOKEN);
   const [org, url] = [SENTRY_ORG || known.org, SENTRY_URL || known.url || 'https://sentry.io'];
@@ -192,7 +194,7 @@ async function main() {
   async function knownScripts(project) {
     const hints = tree.tree.filter(({ path: file }) => /^(?:AGENTS|CLAUDE)\.md$/.test(file)).map((file) => file.sha);
     const hasTests = files.some((file) => isTest(file) && !TEST_SETTINGS.test(file));
-    const key = createHash('sha256').update(JSON.stringify([project, hints, hasTests])).digest('hex').slice(0, 16);
+    const key = createHash('sha256').update(JSON.stringify([GENERATION, project, hints, hasTests])).digest('hex').slice(0, 16);
     const workflowOf = async (run) => (await github(`repos/${name}/actions/runs/${run}`)).workflow_id;
     /** What runs of the main branch have left under this name, or those of the branch on which somebody tries this out. */
     const from = async (kind) => (await artifacts(`sentry-${kind}-${key}`)).filter(({ expired, workflow_run: run }) => !expired && [repository.default_branch, GITHUB_REF_NAME].includes(run.head_branch));

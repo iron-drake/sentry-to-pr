@@ -44,7 +44,7 @@ function step(name, more, ...args) {
   const output = path.join(home, 'output');
   writeFileSync(output, '');
   const { status, stdout, stderr } = spawnSync('node', [name.includes('/') ? name : path.join(SCRIPTS, name), ...args], { cwd: repo, encoding: 'utf8', env: env({ GITHUB_OUTPUT: output, ...more }) });
-  const result = Object.fromEntries([...readFileSync(output, 'utf8').matchAll(/^(\w+)<<(.+)\n([^]*?)\n\2$/gm)].map(([, key, , value]) => [key, value]));
+  const result = Object.fromEntries([...readFileSync(output, 'utf8').matchAll(/^([\w-]+)<<(.+)\n([^]*?)\n\2$/gm)].map(([, key, , value]) => [key, value]));
   return { status, log: stdout + stderr, result };
 }
 /** Other tests may use Docker at the same time, so this only looks at what belongs to these here. */
@@ -191,6 +191,7 @@ function shop(scripts) {
   return folder;
 }
 const TEST = 'for file in test/*.sh; do bash "$file"; done\n';
+const SYNTAX = 'for file in */*.sh; do bash -n "$file"; done\n';
 
 test('the scripts of Codex run one after the other, and everybody hears how it went', { skip: noSudo }, async (context) => {
   const cases = {
@@ -198,11 +199,13 @@ test('the scripts of Codex run one after the other, and everybody hears how it w
     'they work with Docker': [{ 'setup.sh': 'docker pull --quiet busybox:1.38\n', 'test.sh': `docker run --rm busybox:1.38 echo from a container\n${TEST}` }, 'pass', /from a container\n[^]*It works/],
     'an image is missing that an earlier try had': [{ 'setup.sh': 'docker pull --quiet hello-world\n', 'test.sh': 'docker run --rm --pull=never busybox:1.38 true\n' }, 'fail', /No such image: busybox:1\.38/],
     'a test fails': [{ 'setup.sh': 'true\n', 'test.sh': 'echo ::error::This is not from us\nfalse | cat\necho not any more\n' }, 'fail', /::stop-commands::(\S+)\n::error::This is not from us\n\n::\1::\n(?![^]*not any more)/],
-    'they take too long': [{ 'setup.sh': '', 'test.sh': 'sleep 60\n' }, 'timeout', /have not ended in time/, { MINUTES: '0.02' }],
+    'they take too long': [{ 'setup.sh': '', 'test.sh': 'sleep 60\n' }, 'timeout', /has not ended in time/, { MINUTES: '0.02' }],
     'the setup fails': [{ 'setup.sh': 'false\necho not any more\n', 'test.sh': TEST }, 'setup', /setup\.sh ended with 1\. This tries it once more\.(?![^]*not any more)[^]*the installation has failed/],
     'the setup fails once, because the network has its moments': [{ 'setup.sh': '[ -e tried ] || { touch tried; exit 1; }\n', 'test.sh': TEST }, 'pass', /once more/],
     'nobody would notice a mistake': [{ 'setup.sh': 'true\n', 'test.sh': `(${TEST}) || true\n` }, 'blind', /would not notice any mistake/],
     'it only builds the application': [{ 'setup.sh': 'true\n', 'test.sh': 'bash src/price.sh\n' }, 'builds', /it only seems to build the application/],
+    'it checks the syntax, also of the tests, and says so': [{ 'setup.sh': 'true\n', 'test.sh': `# no tests\n${SYNTAX}` }, 'builds', /test\.sh fails, as it should\. Both scripts work\.\n/],
+    'it checks the syntax and does not say so': [{ 'setup.sh': 'true\n', 'test.sh': SYNTAX }, 'pass', /it has to say so with the line "# no tests"/],
     'the setup cannot use what it has started itself': [{ 'setup.sh': 'no-such-program\n', 'test.sh': TEST }, 'setup', /setup\.sh ended with 127/],
     'there are no tests': [{ 'setup.sh': 'true\n', 'test.sh': '' }, 'none', /There is no test\.sh/],
     'there is nothing at all': [{}, 'none', /There is no test\.sh/],
@@ -286,7 +289,7 @@ test('Codex learns how the tests run', { skip: noSudo }, () => {
   const good = learn('try', its);
   assert.equal(good.status, 0, good.log);
   assert.ok(good.log.includes(`a clean repository, options [], a token of ${MARK.length} letters`), good.log);
-  assert.match(good.log, /It works[^]*With broken files of the tests[^]*syntax error[^]*as it should\. Both scripts work\.\n$/);
+  assert.match(good.log, /It works[^]*With broken files of the tests[^]*syntax error[^]*as it should\. Both scripts work\. But if test\.sh runs no tests, [^\n]*try it once more, [^\n]*\n$/);
   assert.equal(git('status', '--porcelain'), '');
 
   // Only a part of it, and then something worse
@@ -301,7 +304,7 @@ test('Codex learns how the tests run', { skip: noSudo }, () => {
   writes({ 'test.sh': 'bash src/price.sh\n' }); // this is no test, but it would notice a mistake
   const build = learn('try', its);
   assert.equal(build.status, 0, build.log);
-  assert.match(build.log, /So it only seems to build the application\. That is right if there are no tests for it\.\n$/);
+  assert.match(build.log, /So it only seems to build the application\. If there are no tests for it, also none inside of the source files, [^\n]*\n$/);
   writes({ 'test.sh': 'bash "$SCRIPTS/helper.sh" || bash ../temp/learned/helper.sh\n', 'helper.sh': 'true\n' });
   const helper = learn('try', its);
   assert.equal(helper.status, 1, helper.log);
@@ -361,9 +364,22 @@ test('the check begins with both scripts on a new machine, and the fix never rea
   git('add', '-A');
   writeFileSync(path.join(home, 'fix.patch'), git('diff', '--cached', '--binary'));
   git('reset', '-q', '--hard');
-  const { status, log, result } = step('check.mjs', { PATCH: path.join(home, 'fix.patch'), SCRIPTS: scripts });
+  const answer = (script) => { writeFileSync(path.join(home, 'answer.json'), JSON.stringify({ fixed: true, script })); return path.join(home, 'answer.json'); };
+  const { status, log, result } = step('check.mjs', { PATCH: path.join(home, 'fix.patch'), ANSWER: answer('false'), SCRIPTS: scripts, TESTS: 'pass' });
   assert.equal(status, 0, log);
-  assert.deepEqual(result, { without: 'fail', with: 'pass', old: 'pass' });
+  assert.deepEqual(result, { without: 'fail', with: 'pass', old: 'pass' }, 'with tests, nobody needs the script of the agent');
+  assert.equal(git('status', '--porcelain'), '');
+
+  // Without tests, the agent shows with a script of its own what its fix does
+  const script = answer('price=$(bash src/price.sh staff)\necho "staff pays $price エン"\ntouch left-behind\n[ "$price" = 5 ]\n');
+  const shown = { 'script-without': 'fail', 'script-with': 'pass', 'script-nonsense': 'fail', 'shown-without': 'staff pays 10 エン', 'shown-with': 'staff pays 5 エン' };
+  writeFileSync(path.join(scripts, 'test.sh'), `# no tests\n${SYNTAX}`);
+  const built = step('check.mjs', { PATCH: path.join(home, 'fix.patch'), ANSWER: script, SCRIPTS: scripts, TESTS: 'builds' });
+  const { without, old, ...others } = built.result; // these two are about the tests
+  assert.deepEqual([built.status, others], [0, { with: 'pass', ...shown }], built.log);
+  const alone = step('check.mjs', { PATCH: path.join(home, 'fix.patch'), ANSWER: script, SCRIPTS: scripts, TESTS: 'none' });
+  assert.deepEqual([alone.status, alone.result], [0, { without: 'none', with: 'none', old: 'none', ...shown }], alone.log);
+  assert.match(alone.log, /\| the script of the agent, without the fix \| fail \|/);
   assert.equal(git('status', '--porcelain'), '');
 });
 

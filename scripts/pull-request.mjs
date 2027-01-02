@@ -55,6 +55,9 @@ export function objection(changes, more = []) {
 
 const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff0-\ufffb\u{e0000}-\u{e0fff}]/gu;
 
+/** Without characters that nobody can see. tool.mjs does this, too, so that Codex tries the same text that runs later. */
+export const visible = (text) => String(text).replace(HIDDEN, '');
+
 export const code = (text) => `\`${String(text).replace(HIDDEN, '').replaceAll('`', "'").replace(/\s+/g, ' ').slice(0, 200)}\``;
 
 /**
@@ -67,7 +70,7 @@ export function prose(value, max = 1500) {
   const short = text.length > max ? `${text.slice(0, max)} …` : text;
   return short
     .split(/(`[^`\n]+`)/)
-    .map((part, index) => (index % 2 ? part : escape(part)))
+    .map((part, index) => (index % 2 ? defuse(part) : escape(part)))
     .join('')
     .replace(/\n{3,}/g, '\n\n');
 }
@@ -81,19 +84,28 @@ const escape = (text) =>
     .replace(/\b(GH)(?=\\?-\d)/gi, '$1\u2060')
     .replace(/\b(www)\./gi, '$1\u2060.');
 
+/**
+ * "Fixes SHOP-2" would mark another issue as resolved in Sentry, here or through Sentry's own GitHub app, which reads on for a while
+ * after such a word. So an invisible character comes in front of these names. Only title() and body() name an issue, the right one.
+ */
+const defuse = (text) => text.replace(/\b(?:fix|clos|resolv)(?:e[sd]?)?\b.*/gi, (rest) => rest.replace(/(?<![\w-])(?=[\w-]*-(?:[A-Z0-9]+|\w*\d\w*)(?![\w-]))/g, '\u2060'));
+
 /** One line without markup, for the title and the commit. */
 export function line(value, max) {
-  const text = String(value ?? '').replace(HIDDEN, '').replace(/\s+/g, ' ').replace(/[<>`]/g, '').trim()
+  const text = visible(value ?? '').replace(/\s+/g, ' ').replace(/[<>`]/g, '').trim()
     .replaceAll('@', '@\u2060').replace(/#(?=\d)/g, 'no. ').replace(/:\/\//g, ': //');
-  return text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+  return defuse(text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
 }
 
-/** The answer of the agent, which should follow answer.schema.json, but might be anything. */
+/**
+ * The answer of the agent, which should follow answer.schema.json, but might be anything. The script loses its hidden characters here
+ * and not where people see it, so that they read what has run. Linux starts nothing with more than 128 KB.
+ */
 export function readAnswer(text) {
   let answer;
   try { answer = JSON.parse(text); } catch { answer = null; }
   const word = (name) => (typeof answer?.[name] === 'string' ? answer[name] : '');
-  return { fixed: answer?.fixed === true, title: word('title'), cause: word('cause'), change: word('change'), doubts: word('doubts') };
+  return { fixed: answer?.fixed === true, title: word('title'), cause: word('cause'), change: word('change'), doubts: word('doubts'), script: Buffer.byteLength(word('script')) < 100_000 ? visible(word('script')).trim() : '' };
 }
 
 // ---------------------------------------------------------------- the bill
@@ -128,16 +140,50 @@ export function bill({ model, tokens } = {}) {
 const list = (changes) =>
   changes.map(({ path, status, added, deleted }) => `${code(path)} (${{ A: 'new', D: 'deleted' }[status] ?? `+${added} −${deleted}`})`).join(', ');
 
+/** Why no test could show anything. `says`: whether test.sh says itself that it runs no tests, see try.mjs. */
+function whyNot({ before, says }) {
+  if (before === 'setup') return 'This project could not be installed here, although nothing was changed yet.';
+  if (says || ['none', 'builds', '', undefined].includes(before)) return 'This project has no tests that run here.';
+  return 'The tests of this project did not work here, although nothing was changed yet.';
+}
+const ONLY_BUILT = '`test.sh` only builds the application or checks its syntax, and that still works with this change.';
+
 /**
- * What the tests have shown. `check`: { before, without, with, old }, each "pass", "fail", "timeout", "none" or empty. `fix`
- * and `tests` come from sortOut. It only says which changes were left out in which run. Which file is a test is a guess.
+ * What the script of the agent has shown, if there is no new test for the error. `check`: { without, with, nonsense }, each as below,
+ * and before, tested and says. `shown`: what it has printed without the fix and with it. `fix`: the changed files.
+ *
+ * The agent has written this script, and nobody has read it yet. So this only says what it did, and not what that proves.
+ */
+export function shownBy(check, shown, script, fix) {
+  const notes = [
+    check.without === 'pass'
+      ? 'But it **also passes without this change**, so it proves nothing about the error.'
+      : 'It **fails without this change, and passes with it**, on a fresh machine and not on the agent’s.',
+    check.without !== 'pass' && fix.some(({ status }) => status === 'A') && 'New files were missing then, and that alone can make it fail.',
+    check.nonsense === 'pass' && 'But it **also passes with a line of nonsense at the beginning and at the end of the changed files**. So it may only take a part out of them, or not use them at all.',
+    'Nobody but the agent has decided what it plays. So read it, and try the change in the real application, too.',
+  ];
+  return [
+    `${check.tested ? 'For the error itself, the agent has written a script' : `**${whyNot(check)}** So the agent has written a script`} that is meant to run the changed code, with stand-ins for what is missing. ${notes.filter(Boolean).join(' ')}`,
+    ...[['Without this change', shown.without], ['With it', shown.with]].map(([name, text]) => `${name}, it prints:\n\n${defuse(block(text || '(lost, because GitHub drops everything that contains a secret)', { language: '' }))}`),
+    `<details><summary>The script</summary>\n\n${defuse(block(script, { max: 10_000 }))}\n\n</details>`, // GitHub takes 65,536 characters, with the two others
+    check.before === 'builds' && !check.tested && ONLY_BUILT,
+  ].filter(Boolean).join('\n\n');
+}
+
+/**
+ * What the tests have shown. `check`: { before, without, with, old }, each "pass", "fail", "timeout", "none" or empty, and
+ * `tested` and `says`, see isTested and saysNoTests in try.mjs. `fix` and `tests` come from sortOut. It only says which changes were left out in which run.
+ * Which file is a test is a guess.
  */
 export function findings(check, { fix, tests }) {
-  if (!check.with) {
-    return `**Nothing was tested.** ${check.before === 'none' || !check.before
-      ? 'Codex has found no tests in this project, or not how they run.'
-      : 'The tests did not work here, although nothing was changed yet. Codex looks at that again in one of the next runs.'}`;
+  if (!check.with || check.with === 'none') {
+    if (check.before === 'none' || !check.before) return '**Nothing was tested.** Codex has found no tests in this project, or not how they run.';
+    const more = !check.says || check.before === 'setup' ? 'Codex looks at that again in one of the next runs.'
+      : check.before === 'blind' ? 'And its `test.sh` would not notice a mistake.' : 'Its build or the check of its syntax has failed before the change already.';
+    return `**Nothing was tested.** ${whyNot(check)} ${more}`;
   }
+  if (!check.tested) return `**${whyNot(check)}** ${ONLY_BUILT} The agent found no way to show more than that, so try it yourself.`;
   if (check.before === 'builds') return 'The application can still be built with this change. But `test.sh` uses **no file of the tests**, so maybe none has run.';
   if (tests.length && !fix.length) return `The tests pass with this change. But **every changed file looks like a part of the tests**, so they could not run without the fix: ${list(tests)}.`;
   const first = {
@@ -157,10 +203,10 @@ export function findings(check, { fix, tests }) {
 export const title = (answer, issue) => `${line(answer.title, 72) || 'Fix an error from Sentry'} (${issue.shortId})`;
 
 /** A script as a block of code. It cannot end that itself, because the line at the end is longer than any such line in it. */
-export function block(script, max = 20_000) {
+export function block(script, { max = 15_000, language = 'bash' } = {}) {
   const text = script.replace(HIDDEN, '').trim();
   const line = '~'.repeat(Math.max(8, ...[...text.matchAll(/~+/g)].map(([tildes]) => tildes.length + 1)));
-  return `${line}bash\n${text.slice(0, max)}${text.length > max ? '\n# ... and more. The whole script is in the files of the run' : ''}\n${line}`;
+  return `${line}${language}\n${text.slice(0, max)}${text.length > max ? '\n# ... and more. The whole script is in the files of the run' : ''}\n${line}`;
 }
 
 /** The two scripts that Codex has written in the job "learn", and what it has said about them. Nobody else has chosen these tests. */

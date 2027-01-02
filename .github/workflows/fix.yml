@@ -272,6 +272,7 @@ jobs:
       contents: read
     outputs:
       changed: ${{ steps.pack.outputs.changed }}
+      script: ${{ steps.pack.outputs.script }}
       tests: ${{ steps.try.outputs.tests }}
       work: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -401,9 +402,10 @@ jobs:
   check:
     name: Run the tests
     needs: [collect, learn, fix]
-    if: ${{ !cancelled() && needs.fix.result == 'success' && needs.fix.outputs.changed == 'true' && (needs.fix.outputs.tests == 'pass' || needs.fix.outputs.tests == 'builds') }}
+    # Without tests, there can be a script by Codex that shows what its fix does
+    if: ${{ !cancelled() && needs.fix.result == 'success' && needs.fix.outputs.changed == 'true' && (needs.fix.outputs.tests == 'pass' || needs.fix.outputs.tests == 'builds' || needs.fix.outputs.script == 'true') }}
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 120 # everything in here has a limit of its own
+    timeout-minutes: 180 # everything in here has a limit of its own
     cache-mode: read
     permissions:
       contents: read
@@ -411,6 +413,11 @@ jobs:
       without: ${{ steps.check.outputs.without }}
       with: ${{ steps.check.outputs.with }}
       old: ${{ steps.check.outputs.old }}
+      script-without: ${{ steps.check.outputs.script-without }}
+      script-with: ${{ steps.check.outputs.script-with }}
+      script-nonsense: ${{ steps.check.outputs.script-nonsense }}
+      shown-without: ${{ steps.check.outputs.shown-without }}
+      shown-with: ${{ steps.check.outputs.shown-with }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -437,7 +444,9 @@ jobs:
         run: node "$RUNNER_TEMP/tools/scripts/check.mjs"
         env:
           PATCH: ${{ runner.temp }}/work/fix.patch
+          ANSWER: ${{ runner.temp }}/work/answer.json
           SCRIPTS: ${{ runner.temp }}/tools/learned
+          TESTS: ${{ needs.fix.outputs.tests }}
           SETUP_TOKEN: ${{ secrets.setup-token }}
 
   propose:
@@ -487,6 +496,11 @@ jobs:
           WITHOUT: ${{ needs.check.outputs.without }}
           WITH: ${{ needs.check.outputs.with }}
           OLD: ${{ needs.check.outputs.old }}
+          SCRIPT_WITHOUT: ${{ needs.check.outputs.script-without }}
+          SCRIPT_WITH: ${{ needs.check.outputs.script-with }}
+          SCRIPT_NONSENSE: ${{ needs.check.outputs.script-nonsense }}
+          SHOWN_WITHOUT: ${{ needs.check.outputs.shown-without }}
+          SHOWN_WITH: ${{ needs.check.outputs.shown-with }}
           DRAFT: ${{ inputs.draft }}
           PROTECT: ${{ inputs.protect }}
           COPIED: ${{ job.workflow_repository == github.repository }}

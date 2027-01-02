@@ -1,7 +1,7 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["fixed", "title", "cause", "change", "doubts"],
+  "required": ["fixed", "title", "cause", "change", "doubts", "script"],
   "properties": {
     "fixed": {
       "type": "boolean",
@@ -22,6 +22,10 @@
     "doubts": {
       "type": "string",
       "description": "What the reviewer should check, and what you could not verify. Empty if there is nothing"
+    },
+    "script": {
+      "type": "string",
+      "description": "The Bash script that fails without your change and passes with it, if you have written one in the place of a test. Otherwise empty"
     }
   }
 }

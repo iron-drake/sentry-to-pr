@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bill, body, findings, line, objection, price, prose, readAnswer, title } from '../scripts/pull-request.mjs';
+import { bill, body, findings, line, objection, price, prose, readAnswer, shownBy, title } from '../scripts/pull-request.mjs';
 
 const change = (path, more) => ({ path, status: 'M', mode: '100644', added: 3, deleted: 1, ...more });
 
@@ -43,7 +43,7 @@ test('refuses links, programs, binary files and too much', () => {
 });
 
 test('reads any answer without failing', () => {
-  assert.deepEqual(readAnswer('{"fixed":true,"title":"T","cause":"C","change":"X","doubts":""}'), { fixed: true, title: 'T', cause: 'C', change: 'X', doubts: '' });
+  assert.deepEqual(readAnswer('{"fixed":true,"title":"T","cause":"C","change":"X","doubts":""}'), { fixed: true, title: 'T', cause: 'C', change: 'X', doubts: '', script: '' });
   for (const text of ['', 'not json', 'null', '[]', '{"fixed":"true","title":{"a":1}}']) assert.equal(readAnswer(text).fixed, false, text);
   assert.equal(readAnswer('{"fixed":true,"title":{"a":1}}').title, '');
 });
@@ -51,7 +51,7 @@ test('reads any answer without failing', () => {
 test('says what was run, and never claims more', () => {
   const fix = [{ path: 'src/a.js', status: 'M', added: 4, deleted: 1 }, { path: 'src/b.js', status: 'A', added: 9, deleted: 0 }];
   const tests = [{ path: 'test/a.js', status: 'M', added: 1, deleted: 12 }];
-  const say = (without, old, more) => findings({ without, with: 'pass', old }, { fix, tests, ...more });
+  const say = (without, old, more) => findings({ tested: true, without, with: 'pass', old }, { fix, tests, ...more });
   const [FIX, TESTS] = ['`src/a.js` (+4 −1), `src/b.js` (new)', '`test/a.js` (+1 −12)'];
   assert.equal(say('fail', 'pass'), `The tests **fail without the changes to ${FIX}, and pass with them**. New files were missing then, and that alone can make a test fail. All runs were on a fresh machine, not on the agent’s.\n\nWith the fix, they also pass without the changes to ${TESTS}.`);
   assert.ok(say('fail', 'fail').includes(`\n\n**But with the fix, they fail without the changes to ${TESTS}.** An old test may not fit the fix`));
@@ -65,8 +65,27 @@ test('says what was run, and never claims more', () => {
   assert.equal(say('none', 'none', { fix: [] }), `The tests pass with this change. But **every changed file looks like a part of the tests**, so they could not run without the fix: ${TESTS}.`);
   const untested = (before) => findings({ before, without: '', with: '', old: '' }, { fix, tests });
   for (const before of ['none', '']) assert.equal(untested(before), '**Nothing was tested.** Codex has found no tests in this project, or not how they run.');
-  for (const before of ['fail', 'timeout', 'setup', 'blind']) assert.match(untested(before), /^\*\*Nothing was tested\.\*\* The tests did not work here, although nothing was changed yet\./);
+  for (const before of ['fail', 'timeout', 'blind']) assert.match(untested(before), /^\*\*Nothing was tested\.\*\* The tests of this project did not work here, although nothing was changed yet\. Codex looks at that again/);
+  assert.match(untested('setup'), /^\*\*Nothing was tested\.\*\* This project could not be installed here/);
   assert.ok(say('fail', 'pass', { tests: [{ path: 'test/`@boss` [x](y).js', status: 'A' }] }).includes("`test/'@boss' [x](y).js` (new)"), 'a name is only a name');
+});
+
+test('without tests, it shows what the script of the agent has shown', () => {
+  const shown = { without: 'clicks twice: a crash', with: 'clicks twice: page 2' };
+  const fix = [{ path: 'a.php', status: 'M' }];
+  const say = (check, out = shown, script = 'x') => shownBy({ before: 'none', without: 'fail', with: 'pass', nonsense: 'fail', ...check }, out, script, fix);
+  const text = say({ before: 'builds' }, shown, 'php replay.php');
+  assert.match(text, /^\*\*This project has no tests that run here\.\*\*[^\n]*It \*\*fails without this change, and passes with it\*\*[^\n]*try the change in the real application, too\.\n\nWithout this change, it prints:\n\n~~~~~~~~\nclicks twice: a crash\n~~~~~~~~\n\nWith it, it prints:\n\n~~~~~~~~\nclicks twice: page 2\n~~~~~~~~\n\n<details><summary>The script<\/summary>\n\n~~~~~~~~bash\nphp replay\.php\n~~~~~~~~\n\n<\/details>\n\n`test\.sh` only builds/);
+  assert.ok(!text.includes('tests pass'));
+  assert.match(say({ without: 'timeout' }), /fails without this change/, 'it can also hang');
+  assert.match(say({ before: 'setup' }), /^\*\*This project could not be installed here, although nothing was changed yet\.\*\* So the agent/);
+  for (const before of ['fail', 'timeout', 'blind']) assert.match(say({ before }), /^\*\*The tests of this project did not work here, although nothing was changed yet\.\*\* So the agent/);
+  assert.match(say({ before: 'fail', says: true }), /^\*\*This project has no tests that run here/, 'if the syntax was wrong before, there are still none');
+  assert.match(say({ without: 'pass', nonsense: 'none' }), /also passes without this change\*\*, so it proves nothing/);
+  assert.match(say({ nonsense: 'pass' }), /passes with it\*\*[^\n]*also passes with a line of nonsense at the beginning and at the end of the changed files\*\*\. So it may only take a part out/);
+  assert.ok(!text.includes('nonsense') && !text.includes('New files') && /is meant to run the changed code/.test(text), 'it claims nothing that nobody has looked at');
+  const hostile = say({}, { without: '~~~~~~~~\n@boss [x](https://evil.example)', with: 'x' }, '~~~~~~~~~\n</details>');
+  assert.match(hostile, /\n~{9}\n~{8}\n@boss[^]*?\n~{9}\n[^]*\n~{10}bash\n~{9}\n<\/details>\n~{10}\n/, 'nothing in there leaves its block');
 });
 
 test('calculates the price like the price list', () => {
@@ -75,6 +94,28 @@ test('calculates the price like the price list', () => {
   assert.equal(price('unknown', { input: 1 }), null);
   assert.equal(bill({ model: 'gpt-6.2-sol', tokens: { input: 400_000, cached: 300_000, written: 0, output: 10_000 } }), '`gpt-6.2-sol`, 410k tokens, about $0.33');
   assert.equal(bill({ model: 'x', tokens: null }), '`x`');
+});
+
+test('the longest text still fits into a pull request', () => {
+  const answer = readAnswer(JSON.stringify({ fixed: true, title: 't', cause: 'x'.repeat(9000), change: 'x'.repeat(9000), doubts: 'x'.repeat(9000), script: 'echo 1\n'.repeat(9000) }));
+  const results = shownBy({ before: 'builds', without: 'fail', with: 'pass' }, { without: 'x'.repeat(3100), with: 'x'.repeat(3100) }, answer.script, [{ path: 'a', status: 'A' }]);
+  const text = body({ answer, issue: { shortId: 'S', url: 'https://x', count: '1', userCount: 0, firstSeen: '' }, results, usage: {}, run: 'https://x', scripts: { setup: 'x\n'.repeat(20_000), test: 'x\n'.repeat(20_000), note: 'x'.repeat(2000) } });
+  assert.ok(text.length < 65_536, String(text.length));
+  assert.equal(readAnswer(JSON.stringify({ script: 'ä'.repeat(50_000) })).script, '', 'Linux could not start that');
+  assert.equal(readAnswer(JSON.stringify({ script: '// A crash\u2028const\u200b ok\r = 1;\u0000\n\tgo();\n' })).script, '// A crashconst ok = 1;\n\tgo();', 'what people read is what has run');
+});
+
+test('the words of the agent name no other issue for Sentry', () => {
+  /** The expressions of Sentry's own GitHub app, from src/sentry/utils/groupreference.py. */
+  const named = (text) => [...text.matchAll(/\b(?:Fix|Fixes|Fixed|Close|Closes|Closed|Resolve|Resolves|Resolved):?\s+([A-Za-z0-9_\-\s,]+)\b/gi)].flatMap(([, names]) => [...names.matchAll(/\b([A-Z0-9_-]+-[A-Z0-9]+)\b/gi)].map(([name]) => name)).filter((name) => /^(?:SHOP|PAY)-/.test(name));
+  const words = ['Fixes SHOP-2', 'It closes the session twice, as in SHOP-2', 'This was fixed in the same way for PAY-7', 'resolved: SHOP-3C, SHOP-4'];
+  for (const text of words) {
+    assert.ok(named(text).length, text);
+    assert.deepEqual(named(line(text, 600)), [], text);
+    assert.deepEqual(named(prose(`${text} and \`${text}\``)), [], text);
+    assert.deepEqual(named(shownBy({ before: 'none', without: 'fail', with: 'pass' }, { without: text, with: text }, `# ${text}`, [])), [], text);
+  }
+  for (const text of ['Fix off-by-one error in the pagination', 'Fix double-click on Back', 'fix: null-safe prices']) assert.equal(line(text, 72), text, 'an ordinary title stays as it is');
 });
 
 test('the title and the commit are one harmless line', () => {

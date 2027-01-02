@@ -1,0 +1,21 @@
+# Marks errors as resolved in Sentry when their fix goes live. Copy this to .github/workflows/sentry-resolved.yml.
+#
+# It looks for "Fixes SHOP-1A" in the messages of the commits that arrive in the branch below. Every fix of sentry-to-pr says that,
+# and your own commits can say it, too. The token needs "Issue & Event: Read & Write".
+
+name: Sentry resolved
+
+on:
+  push:
+    # The branch that goes live, and not one that you merge fixes into first. This file has to be in that branch, too
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  resolve:
+    uses: iron-drake/sentry-to-pr/.github/workflows/resolve.yml@v1
+    permissions:
+      contents: read
+    secrets:
+      sentry-token: ${{ secrets.SENTRY_TOKEN }}

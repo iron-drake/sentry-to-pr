@@ -7,9 +7,9 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { ApiError, fail, github, isMain, output, request, summary } from './common.mjs';
 import { git } from './pack.mjs';
-import { sortOut } from './check.mjs';
-import { bill, body, findings, line, objection, prose, readAnswer, title } from './pull-request.mjs';
-import { canTest, readScripts } from './try.mjs';
+import { fixOf, needsScript, sortOut } from './check.mjs';
+import { bill, body, findings, line, objection, prose, readAnswer, shownBy, title } from './pull-request.mjs';
+import { canTest, isTested, readScripts, saysNoTests } from './try.mjs';
 
 /** Applies the patch to the index only, so not one file of it is written to the disk, and lists what it changes. */
 export function changesIn(patch, cwd) {
@@ -98,7 +98,7 @@ async function openPullRequest(repository, pull) {
 }
 
 async function main() {
-  const { BRIEF, WORK, SCRIPTS, TESTS, WITHOUT, WITH, OLD, DRAFT, PROTECT, COPIED, GITHUB_REPOSITORY: repository, GITHUB_SERVER_URL, GITHUB_RUN_ID } = process.env;
+  const { BRIEF, WORK, SCRIPTS, TESTS, WITHOUT, WITH, OLD, SCRIPT_WITHOUT, SCRIPT_WITH, SCRIPT_NONSENSE, SHOWN_WITHOUT, SHOWN_WITH, DRAFT, PROTECT, COPIED, GITHUB_REPOSITORY: repository, GITHUB_SERVER_URL, GITHUB_RUN_ID } = process.env;
   const cwd = process.cwd();
   const json = (folder, name) => JSON.parse(readFileSync(path.join(folder, name), 'utf8'));
   const issue = json(BRIEF, 'issue.json');
@@ -106,6 +106,7 @@ async function main() {
   const answer = readAnswer(readFileSync(path.join(WORK, 'answer.json'), 'utf8'));
   const check = { before: TESTS, without: WITHOUT, with: WITH, old: OLD };
   const scripts = readScripts(SCRIPTS);
+  const state = { before: TESTS, tested: isTested(TESTS, scripts.test), says: saysNoTests(scripts.test) };
 
   const stop = (reason) => {
     output({ url: '' });
@@ -121,9 +122,18 @@ async function main() {
   const problem = objection(changes, more);
   if (problem) return stop(`The patch was refused. ${problem}\n\nIt is in the files of this run, if you want to look at it.`);
   // The runner drops a result that contains a secret, and whatever runs in that job can declare any word to be one
-  if (!TESTS || (canTest(TESTS) && !(WITHOUT && WITH && OLD))) return stop('The tests ran, but their result got lost, so the patch was not proposed. It is in the files of this run.');
-  if (WITH && WITH !== 'pass') return stop(`The tests do not pass with the fix (${check.with}), so it was not proposed. The patch is in the files of this run.`);
+  const lost = (what) => stop(`${what} ran, but the result got lost, so the patch was not proposed. It is in the files of this run.`);
+  if (!TESTS || (canTest(TESTS) && !(WITHOUT && WITH && OLD))) return lost('The tests');
+  if (canTest(TESTS) && WITH !== 'pass') return stop(`The tests do not pass with the fix (${check.with}), so it was not proposed. The patch is in the files of this run.`);
+  const ownScript = needsScript(TESTS, WITHOUT) ? answer.script : ''; // otherwise nobody has run it
+  if (ownScript && !(SCRIPT_WITHOUT && SCRIPT_WITH)) return lost('The script of the agent');
+  if (ownScript && SCRIPT_WITH !== 'pass') return stop(`The agent has written a script to show that its fix works, and that script does not pass (${SCRIPT_WITH}). So the fix was not proposed. Both are in the files of this run.`);
 
+  const sorted = sortOut(changes, scripts.test);
+  const results = [
+    (state.tested || !ownScript) && findings({ ...check, ...state }, sorted),
+    ownScript && shownBy({ ...state, without: SCRIPT_WITHOUT, with: SCRIPT_WITH, nonsense: SCRIPT_NONSENSE }, { without: SHOWN_WITHOUT, with: SHOWN_WITH }, ownScript, fixOf(changes)),
+  ].filter(Boolean).join('\n\n');
   const head = await startingPoint(repository, issue.base, git(['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim(), changes);
   const branch = await createBranch(repository, issue.branch, head);
   const headline = title(answer, issue);
@@ -132,7 +142,7 @@ async function main() {
     await commit(repository, branch, head, { headline, body: `${line(answer.cause, 600)}\n\nFixes ${issue.shortId}` }, contentOf(changes, cwd));
     const pull = await openPullRequest(repository, {
       title: headline, head: branch, base: issue.base, draft: DRAFT !== 'false', maintainer_can_modify: true,
-      body: body({ answer, issue, results: findings(check, sortOut(changes, scripts.test)), scripts, usage, run }),
+      body: body({ answer, issue, results, scripts, usage, run }),
     });
     output({ url: pull.html_url });
     summary(`### ${issue.shortId}: ${pull.html_url}\n\n${bill(usage)}`);

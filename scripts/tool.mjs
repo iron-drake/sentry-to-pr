@@ -10,11 +10,11 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import { StringDecoder } from 'node:string_decoder';
-import { inBox } from './box.mjs';
+import { excerpt, inBox } from './box.mjs';
 import { isThere } from './docker.mjs';
 import { patchSince } from './pack.mjs';
-import { canTest, readScripts } from './try.mjs';
+import { visible } from './pull-request.mjs';
+import { canTest, isTested, readScripts } from './try.mjs';
 
 const PORT = 4815; // also in codex.toml
 const BOX = 'sentry-to-pr-tool';
@@ -28,7 +28,7 @@ const test = canTest(env.TESTS) ? readScripts(env.SCRIPTS).test : '';
 
 const TOOL = {
   name: 'run_tests',
-  description: `Runs a command with bash in a fresh copy of the repository as it is now, and returns its output. It ends at the first part that fails, as with bash -eo pipefail, and after 15 minutes at the latest. ${test ? 'Without a command, it runs all tests.' : ''}
+  description: `Runs a command with bash in a fresh copy of the repository as it is now, and returns its output. It ends at the first part that fails, as with bash -eo pipefail, and after 15 minutes at the latest. ${test ? `Without a command, it runs ${isTested(env.TESTS, test) ? 'all tests' : 'test.sh, which has no tests'}.` : ''}
 There is no network, but programs can talk to each other on localhost${isThere() ? ', and Docker works, with the images that are there already' : ''}. What the command writes is gone afterwards, and so are the programs that it has started.`,
   inputSchema: { type: 'object', properties: { command: { type: 'string', description: 'For example the command for a single test file' } }, required: test ? [] : ['command'], additionalProperties: false },
 };
@@ -44,20 +44,10 @@ async function runInBox(id, command) {
   if (isOver()) throw new Error('Nobody waits for it any more.');
   // It would go on for nothing, and the next one would have to wait. The container may only be about to start, so this looks again
   const watch = setInterval(() => isOver() && spawnSync('docker', ['rm', '--force', BOX], { stdio: 'ignore' }), 500);
-  let [start, end, length] = ['', '', 0];
-  const decoder = new StringDecoder(); // a letter can come in two parts
-  const onOutput = (chunk) => {
-    const part = decoder.write(chunk);
-    length += part.length;
-    const room = START - start.length;
-    start += part.slice(0, room);
-    end = (end + part.slice(room)).slice(-END);
-  };
-  const code = await inBox(command, { env, name: BOX, onOutput, isOver }).catch((error) => { throw new Error(`${error.message}\n\n${start}${end}`); }).finally(() => clearInterval(watch));
-  const missing = length - start.length - end.length;
+  const printed = excerpt(START, END);
+  const code = await inBox(command, { env, name: BOX, onOutput: printed.add, isOver }).catch((error) => { throw new Error(`${error.message}\n\n${printed}`); }).finally(() => clearInterval(watch));
   const result = { 0: 'It ended with 0.', 124: 'It took too long and was stopped.', 137: 'It took too long and was stopped.' }[code] ?? `It ended with ${code}.`;
-  const text = `${result}\n\n${start}${missing > 0 ? `\n[... ${missing} characters are left out here ...]\n` : ''}${end}`;
-  return text.toWellFormed(); // the cut can go through an emoji, and Codex refuses a half one
+  return `${result}\n\n${printed}`;
 }
 
 /** The patch, or the reason why there is none. A later job refuses more than 400 lines. */
@@ -71,7 +61,7 @@ async function makePatch(before) {
 const answers = {
   initialize: ({ protocolVersion }) => ({ protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'sentry-to-pr', version: '1' } }),
   'tools/list': () => ({ tools: [TOOL] }),
-  'tools/call': async ({ arguments: given }, id) => ({ content: [{ type: 'text', text: await next(() => runInBox(id, String(given?.command || test))).catch((error) => `It could not be started: ${error.message}`) }] }), // for example because the command is too long
+  'tools/call': async ({ arguments: given }, id) => ({ content: [{ type: 'text', text: await next(() => runInBox(id, given?.command ? visible(given.command) : test)).catch((error) => `It could not be started: ${error.message}`) }] }), // for example because the command is too long
 };
 
 http.createServer(async (request, response) => {

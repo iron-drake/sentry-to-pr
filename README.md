@@ -4,8 +4,9 @@ An error shows up in Sentry, and a little later there is a draft pull request in
 by [Codex](https://github.com/openai/codex-action) and, if possible, a test that fails without it. You add one file and two
 secrets. How your project is installed and tested, Codex finds out by itself.
 
-So far this has only run on a demo project, with stand-ins for Sentry, GitHub and the model. The action by OpenAI, Codex and
-its sandbox were the real ones.
+It repaired its first real error on January 2, 2027, in a PHP application without tests. That took 13 minutes and cost $0.31,
+plus GitHub's machines. The fix was right, but it answered a second click on the same button with an error page, so a person
+still changed one line. What came out of that is in here now: [what it does without tests](#if-there-are-no-tests).
 
 ## Set it up
 
@@ -67,6 +68,21 @@ copy of the repository. While Codex works, it can use the same box as often as i
 3. **With the fix, but with your tests as they were.** If they fail, the pull request warns you, because the agent may have
    changed or switched off a test that was in its way.
 
+### If there are no tests
+
+Or if they need more than a machine on GitHub has, or if none can reach the code in question. Then Codex shows in another way that its fix works. It writes a script that
+runs the real code, with small stand-ins for what is missing, such as the framework, the database or the session. The script
+plays the error and what people do around it, for example a second click or a session that is over, and prints what they see.
+`check` runs it on a fresh machine, without the fix and with it, and both answers are in the pull request. Then it runs it once
+more with nonsense in the changed files, to see whether the script uses them at all. If it does not pass with the fix, there is no
+pull request.
+
+But only Codex has decided what this script plays, and the stand-ins are its own idea of the rest. So read it, and try such a fix
+in the real application before you merge it. And if Codex finds no way to run the code at all, it repairs the error anyway, and the
+pull request says that nothing was tested.
+
+### What is a test
+
 The workflow recognizes tests by the usual names, such as `cart.test.js`, `test_cart.py` or `jest.config.js`, and by the scripts
 that start them. Everything else counts as the fix, also a test inside of a source file, as in Rust. The pull request lists the
 files that were left out in the first and in the last run, so you can see if it was wrong.
@@ -92,8 +108,9 @@ working, it repairs them in the next run.
 - **Private packages:** pass a token that can only read them as the secret `setup-token`, next to the other two. Codex gets it as
   `$SETUP_TOKEN` while it looks for the way to install your project, and so does `setup.sh`. The Codex that has read the error
   does not.
-- **If it does not find a way,** or if your tests fail before anything is changed, Codex tries to fix the error anyway. The
-  pull request then says that nothing was tested.
+- **If it does not find a way,** or if your tests fail before anything is changed, it goes on
+  [without them](#if-there-are-no-tests). If you know that already, write it into that file, and Codex does not have to search
+  for an hour.
 - **Several applications in one repository:** give each one a copy of the workflow with its own `sentry-project`. The schedule
   and the relay can handle that, a GitHub issue always starts `sentry-to-pr.yml`. The two limits count for all of them together.
 
@@ -103,13 +120,14 @@ How often Codex finds the way, I have not measured yet. In a trial, Claude took 
 
 ## What it costs
 
-About $0.60 to $0.80 for an attempt, as of January 2027. This comes from benchmarks, and real projects can be more expensive:
+Expect $0.20 to $0.80 for an attempt, as of January 2027. The first real one cost $0.10 for Codex and about as much for GitHub's
+machines. The benchmarks are more expensive, and so are some real projects:
 
 - **OpenAI:** two benchmarks measured [$0.57](https://artificialanalysis.ai/agents/coding-agents/comparisons/claude-code-vs-codex)
   and [$0.69](https://cognition.com/frontiercode) per task for `gpt-6.2-sol` with medium effort, which is the default here. The
   pull request says what it was in your case.
-- **Getting to know your tests:** by my own estimate $0.40 to $3, about once a month for each application, and again when the
-  scripts stop working or when your `AGENTS.md` changes, which can be every week in a busy project. For each version of that file,
+- **Getting to know your tests:** $0.21 in the first real project, and by my own estimate up to $3 in a large one. That comes
+  about once a month for each application, and again when the scripts stop working or when your `AGENTS.md` changes, which can be every week in a busy project. For each version of that file,
   three runs a week is the limit. The summary of the run says what it was.
 - **GitHub:** about ten cents in a private repository, if Codex works for eight minutes and your tests need one. With tests
   that need five, it is twice that. Each job counts as at least one minute, so a run that ends in the first job costs $0.002,
@@ -119,6 +137,35 @@ About $0.60 to $0.80 for an attempt, as of January 2027. This comes from benchma
 
 If you pay for Sentry anyway and do not need Codex, look at [`examples/seer.yml`](examples/seer.yml) first. It asks Sentry's own
 agent to do the same, for about $1.30 a fix, and it is a single file.
+
+## After the merge
+
+The issue stays open in Sentry until somebody marks it as resolved. That is right at the moment when the fix goes live, and not
+before: until then the error goes on, and Sentry would report it as one that has come back. So it depends on how you deploy, and
+both ways are optional:
+
+| Your application goes live | Who closes the issue |
+| --- | --- |
+| By itself, when somebody pushes to a branch | [`examples/sentry-resolved.yml`](examples/sentry-resolved.yml), a second workflow |
+| By hand, or at another time | Sentry, with "Auto Resolve" |
+
+**The second workflow:** copy the file to `.github/workflows/` and write down the branch that goes live. When new commits arrive
+there, it looks for "Fixes SHOP-1A" in their messages, waits ten minutes until they are live, and marks these issues as resolved.
+Every fix of sentry-to-pr says that, and your own commits can say it, too. If you merge into one branch first and release from
+another, the message travels along. It only gets lost if you squash, and the message is your own or nothing but the title. The service
+account needs "Issue & Event: Read & Write" for this, and then a new token, because an existing one does not get new permissions.
+Leave this workflow away if your project has the same name in another tracker: it cannot tell whether SHOP-12 is from there.
+
+**Auto Resolve** is in Sentry, under Settings → Projects → your project → General Settings. It closes every issue that has not
+been seen for as many days as you choose. That is for all issues of the project, and it begins right away, so old ones disappear
+from the list.
+
+If the error comes back after that, Sentry opens the issue again by itself. Then start the workflow again with `force`.
+
+**If Sentry's GitHub app is connected, tell Sentry your releases, too, with their commits.** Then you need neither of the two:
+Sentry reads "Fixes SHOP-1A" itself, and
+[closes the issue with the release that has the fix](https://docs.sentry.io/integrations/source-code-mgmt/github/#resolve-via-commit-or-pull-request).
+But without releases it waits for that one for ever, and an error that comes back does not open its issue again, whoever closed it.
 
 ## When there is no pull request
 
@@ -150,7 +197,7 @@ You need none of them. They go under `with:` in your workflow, and [`fix.yml`](.
 
 | Name | Default | |
 | --- | --- | --- |
-| `sentry-project` | The one that the token can see | The slug of yours if the token can see several, or several with a space in between |
+| `sentry-project` | The one that the token can see | The slug or the number of yours if the token can see several, or several with a space in between |
 | `sentry-environment` | All but development, tests and staging | Where the schedule looks for errors, as Sentry calls it |
 | `search` | `is:unresolved issue.category:error age:-7d times_seen:>=3` | What it looks for, in the language of Sentry's own search. With `lastSeen:-7d` instead of `age:-7d`, it works through your old errors as well |
 | `model`, `effort` | `gpt-6.2-sol`, `medium` | |

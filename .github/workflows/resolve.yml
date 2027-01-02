@@ -1,0 +1,50 @@
+# Marks errors as resolved in Sentry when their fix goes live. Your repository calls this workflow, see
+# examples/sentry-resolved.yml. There is no AI in here.
+
+name: Mark errors as resolved
+
+on:
+  workflow_call:
+    inputs:
+      wait-minutes:
+        description: How long it takes after a push until it is live, up to 100. An error that comes in later opens the issue again
+        type: number
+        default: 10
+      sentry-org:
+        description: Slug of the organization in Sentry. Not needed if the token belongs to a service account, because that says it
+        type: string
+        default: ""
+      sentry-url:
+        description: Address of Sentry. Not needed if the token belongs to a service account
+        type: string
+        default: ""
+    secrets:
+      sentry-token:
+        description: Token of a service account in Sentry with "Issue & Event - Read & Write"
+        required: true
+
+permissions: {}
+
+jobs:
+  resolve:
+    name: Mark errors as resolved
+    runs-on: ${{ inputs.wait-minutes > 10 && 'ubuntu-latest' || 'ubuntu-slim' }} # GitHub stops the small ones after 15 minutes
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      # The scripts next to this workflow, in exactly the version that was called
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - run: node scripts/resolve.mjs
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          WAIT_MINUTES: ${{ inputs.wait-minutes }}
+          SENTRY_URL: ${{ inputs.sentry-url }}
+          SENTRY_ORG: ${{ inputs.sentry-org }}
+          SENTRY_TOKEN: ${{ secrets.sentry-token }}
+          GITHUB_TOKEN: ${{ github.token }}
