@@ -4,7 +4,7 @@ An error shows up in Sentry, and a little later there is a draft pull request in
 by [Codex](https://github.com/openai/codex-action) and, if possible, a test that fails without it. You add one file and two
 secrets. How your project is installed and tested, Codex finds out by itself.
 
-It repaired its first real error on January 2, 2027, in a PHP application without tests. That took 13 minutes and cost $0.31,
+It repaired its first real error on January 2, 2027, in a web application without tests. That took 13 minutes and cost $0.31,
 plus GitHub's machines. The fix was right, but it answered a second click on the same button with an error page, so a person
 still changed one line. What came out of that is in here now: [what it does without tests](#if-there-are-no-tests).
 
