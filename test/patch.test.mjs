@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import { containerArguments, copyTo, FILES } from '../scripts/box.mjs';
-import { filesOf, isTest, patched, sortOut } from '../scripts/check.mjs';
+import { filesOf, isTest, patched, replay, sortOut } from '../scripts/check.mjs';
 import { patchSince, tokensUsed } from '../scripts/pack.mjs';
 import { changesIn, contentOf } from '../scripts/propose.mjs';
 import { objection } from '../scripts/pull-request.mjs';
+import { isTested } from '../scripts/try.mjs';
 
 let home;
 let repo;
@@ -153,6 +154,49 @@ test('the check can take back the fix and leave its test, or the other way round
   assert.equal(read(repo, 'src/cart.js'), 'one\ntwo\nthree\n');
 });
 
+test('the script of the agent runs without the fix and with it, and its words survive the way', async () => {
+  const patch = workOf(() => write('src/cart.js', 'fixed\n'));
+  const runs = [];
+  /** Like runTests, but without a container. A letter of several bytes comes in two parts. */
+  const run = async (script, title, changes, onOutput) => {
+    const copy = path.join(home, `copy-${runs.push(title)}`);
+    prepare(copy, changes);
+    const { stdout, status } = spawnSync('bash', ['-eo', 'pipefail', '-c', script], { cwd: copy });
+    for (let at = 0; at < stdout.length; at += 7) onOutput(stdout.subarray(at, at + 7));
+    return status ? 'fail' : 'pass';
+  };
+  const before = [process.stdout.write, process.cwd()];
+  process.stdout.write = () => true;
+  process.chdir(repo);
+  try {
+    const good = { 'script-without': 'fail', 'script-with': 'pass', 'script-nonsense': 'fail', 'shown-without': 'カート: one', 'shown-with': 'カート: fixed' };
+    assert.deepEqual(await replay(patch, 'echo "カート: $(head -1 src/cart.js)"; [ "$(cat src/cart.js)" = fixed ]', run), good);
+    assert.equal((await replay(patch, '[ ! -s .git/for-the-box/back ] && echo "page 2"', run))['script-nonsense'], 'pass', 'it never looks at the changed file');
+    const long = await replay(patch, 'seq 5000; echo the crash', run);
+    assert.match(long['shown-with'], /^1\n2\n[^]*\n\[\.\.\. \d+ characters are left out here \.\.\.\]\n[^]*\nthe crash$/);
+    assert.deepEqual([long['script-nonsense'], long['shown-with'].length < 3100], ['none', true], 'if it passes without the fix, nothing else matters');
+    assert.equal((await replay(patch, 'true', run))['shown-with'], '(nothing)');
+    // In some applications, the code itself looks like a test. Then "without the fix" still has to be without it
+    const odd = workOf(() => write('test/cart.test.js', 'fixed\n'));
+    assert.deepEqual(Object.values(await replay(odd, 'cat test/cart.test.js; grep -q fixed test/cart.test.js', run)).slice(0, 2), ['fail', 'pass']);
+    // Nonsense in a part of the files says nothing about the others, such as a template
+    const mixed = workOf(() => { write('src/cart.js', 'fixed\n'); write('src/cart.twig', 'fixed\n'); });
+    assert.equal((await replay(mixed, 'grep -q fixed src/cart.twig', run))['script-nonsense'], 'none');
+    // A test that the script starts is there in every run, or its absence would look like the error
+    const withTest = workOf(() => { write('src/cart.js', 'fixed\n'); write('test/new.test.js', 'a test\n'); });
+    assert.deepEqual(Object.values(await replay(withTest, 'cat test/new.test.js', run)).slice(0, 4), ['pass', 'pass', 'none', 'a test']);
+  } finally { process.stdout.write = before[0]; process.chdir(before[1]); }
+  assert.match(runs[0], /without the fix\. This has to fail/);
+});
+
+test('a script says itself if it runs no tests', () => {
+  for (const [test, expected] of [['npm test\n', true], ['#!/bin/bash\n# no tests\nphp -l a.php\n', false], ['  # No tests, only the syntax\nphp -l a.php\n', false], ['echo "# no tests"\nnpm test\n', true], ['# No tests are left out.\nnpm test\n', true], ['# No tests in packages/admin, so only the API is tested\nnpm test\n', true], ['# no tests need Docker\nnpm test\n', true],
+    ...['-', '–', '—', '--', ':', ','].map((mark) => [`# no tests ${mark} only the syntax\nphp -l a.php\n`, false])]) {
+    for (const result of ['pass', 'builds']) assert.equal(isTested(result, test), expected, test);
+    for (const result of ['none', 'fail', 'timeout', 'setup', 'blind', '']) assert.equal(isTested(result, test), false);
+  }
+});
+
 test('a program that is taken back can still be started', () => {
   write('bin/run', 'one\n'); chmodSync(file('bin/run'), 0o755); git('add', '-A'); git('commit', '-qm', 'second');
   const patch = workOf(() => rmSync(file('bin/run')));
@@ -200,7 +244,7 @@ test('the tests run without network, and can only write to a copy of the reposit
 });
 
 test('the tests get the variables of the machine, but nothing of ours, and nothing that sounds like a secret', () => {
-  const env = { PATH: '/bin', HOME: '/home/runner', DATABASE_URL: 'sqlite://x', JAVA_HOME: '/usr/lib/jvm/21', NPM_TOKEN: 'x', DB_SECRET: 'x', api_key: 'x', GITHUB_ENV: 'x', RUNNER_TEMP: 'x', ACTIONS_RUNTIME_URL: 'x', SUDO_USER: 'x', DOCKER_HOST: 'x', PATCH: 'x', SCRIPTS: 'x', TESTS: 'x', LOG: 'x', TMPDIR: '/x', 'BASH_FUNC_x%%': '() { :; }' };
+  const env = { PATH: '/bin', HOME: '/home/runner', DATABASE_URL: 'sqlite://x', JAVA_HOME: '/usr/lib/jvm/21', NPM_TOKEN: 'x', DB_SECRET: 'x', ANSWER: 'x', PATCH: 'x', api_key: 'x', GITHUB_ENV: 'x', RUNNER_TEMP: 'x', ACTIONS_RUNTIME_URL: 'x', SUDO_USER: 'x', DOCKER_HOST: 'x', PATCH: 'x', SCRIPTS: 'x', TESTS: 'x', LOG: 'x', TMPDIR: '/x', 'BASH_FUNC_x%%': '() { :; }' };
   const passed = containerArguments({ ...BOX, env }).filter((arg) => arg.startsWith('--env=')).map((arg) => arg.slice(6));
   assert.deepEqual(passed.sort(), ['CI=true', 'DATABASE_URL=sqlite://x', 'HOME=/home/runner', 'JAVA_HOME=/usr/lib/jvm/21', 'LANG=C.UTF-8', 'PATH=/bin']);
 });

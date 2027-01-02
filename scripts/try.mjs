@@ -9,7 +9,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { inBox, isOurs } from './box.mjs';
+import { FILES, inBox, isOurs } from './box.mjs';
 import { endSetup, placeOfImages, startForSetup } from './docker.mjs';
 
 const MINUTES = 30; // for setup.sh, also in learn.md
@@ -86,9 +86,12 @@ function forget(secret) {
   console.log(`setup.sh has left the token for private packages in these files, so they are deleted: ${files.slice(0, 20).join(', ')}`);
 }
 
-/** Runs test.sh in the closed box. `changes`: what the box does before that, see patched() in check.mjs. */
-export async function runTests(test, title, changes) {
-  const status = await onlyText(title, () => inBox(test, changes));
+/**
+ * Runs test.sh in the closed box. `changes`: what the box does before that, see patched() in check.mjs. `onOutput`: gets what it
+ * prints, in the place of the log.
+ */
+export async function runTests(test, title, changes, onOutput) {
+  const status = await onlyText(title, () => inBox(test, { ...changes, onOutput }));
   if ([124, 137].includes(status)) return 'timeout';
   return status === 0 ? 'pass' : 'fail';
 }
@@ -96,10 +99,28 @@ export async function runTests(test, title, changes) {
 /** Whether test.sh is of any use, see prove() in learn.mjs. "builds": it runs no tests, but notices if the application is broken. */
 export const canTest = (result) => ['pass', 'builds'].includes(result);
 
+/**
+ * Codex writes this line into test.sh if it runs no tests. "# No tests are left out" is something else. Nothing else gives it away: a check of the syntax also fails if the
+ * files of the tests are broken, and then the pull request would say that the tests pass.
+ */
+export const saysNoTests = (test) => /^[ \t]*# no tests\b(?![ \t]+\w)/im.test(test);
+
+/** Whether the application has tests that run here. Otherwise the agent has to show in another way that its fix works. */
+export const isTested = (result, test) => canTest(result) && !saysNoTests(test);
+
+/** Files with a program in them, by their names. Elsewhere, two lines of nonsense do not have to break anything. */
+export const CODE = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|py|rb|php|phtml|inc|java|kts?|scala|groovy|go|rs|zig|d|cs|fs|vb|swift|dart|elm|exs?|erl|clj|c|cc|cpp|h|hpp|m|mm|lua|p[lm]|r|jl|hs|ml|gd|ps1|sh|cljs|cf[mc])$/i;
+
+/** For a run that has to fail: puts two lines into these files that make no sense in any language, also not in front of "<?php". */
+export const broken = (files) => ({
+  files: { broken: files.join('\0') },
+  first: `xargs --null --arg-file=${FILES}/broken sed -i -e '1i<?php ) broken on purpose (' -e '$a) broken on purpose ('`,
+});
+
 const RESULTS = {
-  pass: 'It works: the tests have passed.',
-  fail: 'It does not work: the tests have failed.',
-  timeout: 'It does not work: the tests have not ended in time.',
+  pass: 'It works: test.sh has passed.',
+  fail: 'It does not work: test.sh has failed.',
+  timeout: 'It does not work: test.sh has not ended in time.',
   setup: 'It does not work: the installation has failed.',
   none: 'The installation has worked. There is no test.sh.',
 };

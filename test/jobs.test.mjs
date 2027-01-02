@@ -110,11 +110,21 @@ test('right before Codex starts, it learns about the tests, and the work of the 
   assert.ok(prompt().includes('~~~~~~~~bash\ndocker compose up --wait # $& $1\nnpm test\n~~~~~~~~'), 'the script, letter by letter');
   assert.ok(!(await before('builds')).failed);
   assert.match(prompt(), /Without a command, it runs all of them/, 'also if it only builds');
-  for (const result of ['none', 'fail', 'setup', 'blind', '']) {
+  for (const result of ['fail', 'timeout', 'setup', 'blind']) {
     assert.ok(!(await before(result)).failed);
-    assert.match(prompt(), /The tests of this project do not run here at the moment/, result);
-    assert.ok(!prompt().includes('npm test') && !/{{(?!report)/.test(prompt()), result);
+    assert.match(prompt(), /tests of this project do not work here at the moment[^]*write a Bash script[^]*also write one for this error, next to them\.[^]*This script does not work here at the moment[^]*npm test/, result);
   }
+  writeFileSync(path.join(temp, 'learned', 'test.sh'), '');
+  for (const result of ['none', '']) {
+    assert.ok(!(await before(result)).failed);
+    assert.match(prompt(), /This project has no tests that run here\.[^]*write a Bash script that shows the error[^]*Put your script into "script" of your answer[^]*bash -eo pipefail/, result);
+    assert.ok(!prompt().includes('This script') && !/{{(?!report)/.test(prompt()), result);
+  }
+  writeFileSync(path.join(temp, 'learned', 'test.sh'), '# no tests\nphp -l index.php\n');
+  assert.ok(!(await before('builds')).failed);
+  assert.match(prompt(), /This project has no tests that run here\.[^]*This script runs no tests\. It only builds[^]*has to pass with your change, too[^]*php -l index\.php/, 'if test.sh says so itself');
+  assert.ok(!(await before('fail')).failed);
+  assert.match(prompt(), /This project has no tests that run here\./, 'also if its check has failed because of this very error');
 
   patch = 'diff --git a/old file.cs b/old file.cs\nindex 1..2 100644\n';
   const second = await before('pass');
@@ -483,9 +493,10 @@ test('pack knows whether an attempt has cost something, and fetches the patch', 
   await new Promise((resolve) => tool.listen(0, '127.0.0.1', resolve));
   context.after(() => tool.close());
   const pack = (env) => run('pack.mjs', { BEFORE: 'abc', CODEX_HOME: codex, MODEL: 'gpt-6.2-sol', OUT: path.join(home, 'work'), TOOL_URL: `http://127.0.0.1:${tool.address().port}`, ...env });
-  assert.deepEqual((await pack({ CODEX: 'failure' })).output, { paid: 'false', changed: 'false' }, 'the key had reached its limit');
+  assert.deepEqual((await pack({ CODEX: 'failure' })).output, { paid: 'false', changed: 'false', script: 'false' }, 'the key had reached its limit');
   answer = [200, Buffer.from([0x2b, 0xe4, 0x0a])]; // not UTF-8
-  assert.deepEqual((await pack({ CODEX: 'success', ANSWER: '{}' })).output, { paid: 'true', changed: 'true' });
+  assert.deepEqual((await pack({ CODEX: 'success', ANSWER: '{}' })).output, { paid: 'true', changed: 'true', script: 'false' });
+  assert.equal((await pack({ CODEX: 'success', ANSWER: '{"script":"php replay.php"}' })).output.script, 'true');
   assert.deepEqual([...readFileSync(path.join(home, 'work', 'fix.patch'))], [0x2b, 0xe4, 0x0a], 'byte for byte');
   assert.deepEqual([...new Set(asked)], ['/last-patch/abc'], 'so the tool knows that Codex has ended');
   mkdirSync(path.join(codex, 'sessions'), { recursive: true });
@@ -495,6 +506,59 @@ test('pack knows whether an attempt has cost something, and fetches the patch', 
   const { failed, output, log } = await pack({ CODEX: 'success', ANSWER: '{}' });
   assert.ok(failed && /could not be read: git cannot add a repository/.test(log), log);
   assert.deepEqual(output, { paid: 'true' }, 'but it is known that this was paid');
+});
+
+// ---------------------------------------------------------------- resolve
+
+const commits = (...messages) => (body, query) => [200, { total_commits: messages.length, commits: messages.slice((query.get('page') - 1) * 100, query.get('page') * 100).map((message) => ({ commit: { message } })) }];
+const resolve = (env) => run('resolve.mjs', { BEFORE: 'aaa1', AFTER: 'bbb2', WAIT_MINUTES: '0', SENTRY_URL: address(), SENTRY_ORG: 'acme', SENTRY_TOKEN: 'sentry', ...env });
+const ISSUES = '/api/0/organizations/acme/issues';
+
+test('a fix that goes live is marked as resolved in Sentry, and nothing else', async () => {
+  answers = {
+    // Our own commit, from long ago and through another branch, then what people write
+    'GET /repos/acme/shop/compare/aaa1...bbb2': commits('Guard against an empty cart (SHOP-1A)\n\nx is undefined\n\nFixes SHOP-1A', ...Array(120).fill('Work'), 'Show prices again (fixes SHOP-MORE-2B)', 'Resolved: EL-7174', 'Merge pull request #383', 'Fixes SHOP-1A'),
+    [`GET ${ISSUES}/SHOP-1A/`]: [200, issue],
+    [`GET ${ISSUES}/SHOP-MORE-2B/`]: [200, { ...issue, id: '43', status: 'resolved' }],
+    [`PUT ${ISSUES}/42/`]: [200, {}],
+  };
+  const { failed, log } = await resolve();
+  assert.ok(!failed, log);
+  assert.deepEqual(calls.filter(({ name }) => name.startsWith('PUT')).map(({ name, body: sent, token }) => [name, sent, token]), [[`PUT ${ISSUES}/42/`, { status: 'resolved' }, 'Bearer sentry']]);
+  assert.match(log, /- SHOP-1A: resolved: https:\/\/acme\.sentry\.io\/issues\/42\/\n\nNot open, or not in Sentry for this token: SHOP-MORE-2B, EL-7174\./);
+});
+
+test('without anything to resolve, nobody asks Sentry', async () => {
+  answers = { 'GET /repos/acme/shop/compare/aaa1...bbb2': commits('Fix the cart', 'fixes #12', 'Prefixes SHOP-1A', 'Closes the door of SHOP-1A', 'The script says:\n\n~~~~~~~~bash\n# Fixes SHOP-1A\n~~~~~~~~\n\nand `fixes SHOP-1A`') };
+  const { failed, log } = await resolve();
+  assert.ok(!failed && /None of the new commits fixes an open issue in Sentry\.\n/.test(log), log);
+  const fresh = await resolve({ BEFORE: '0'.repeat(40) });
+  assert.ok(!fresh.failed && /This branch is new/.test(fresh.log), fresh.log);
+  assert.ok(calls.every(({ name }) => name === 'GET /repos/acme/shop/compare/aaa1...bbb2'));
+});
+
+test('names that are not from Sentry cost no time, and one that fails does not keep the others open', async () => {
+  answers = { 'GET /repos/acme/shop/compare/aaa1...bbb2': commits('Fixes EL-7174', 'Fix UTF-8 names', 'Fixes WEBSITE-2'), [`GET ${ISSUES}/WEBSITE-2/`]: [403, { detail: 'another project' }] };
+  const began = Date.now();
+  const nothing = await resolve({ WAIT_MINUTES: '10' });
+  assert.ok(!nothing.failed && Date.now() - began < 20_000 && /Not open, or not in Sentry for this token: EL-7174, UTF-8, WEBSITE-2\./.test(nothing.log), nothing.log);
+
+  answers = {
+    'GET /repos/acme/shop/compare/aaa1...bbb2': commits('Fixes SHOP-1A', 'Fixes WEBSITE-2', 'Fixes SHOP-3C'),
+    [`GET ${ISSUES}/SHOP-1A/`]: [200, issue], [`PUT ${ISSUES}/42/`]: [502, {}],
+    [`GET ${ISSUES}/WEBSITE-2/`]: [403, {}],
+    [`GET ${ISSUES}/SHOP-3C/`]: [200, { ...issue, id: '44' }], [`PUT ${ISSUES}/44/`]: [200, {}],
+  };
+  const { failed, log } = await resolve();
+  assert.match(log, /- SHOP-1A: PUT \S+ was answered with 502[^\n]*\n- SHOP-3C: resolved: \S+\n\n[^\n]*WEBSITE-2\.\n::error::PUT /);
+  assert.ok(failed, 'so that somebody starts it again');
+});
+
+test('it says so if the token may not change anything in Sentry', async () => {
+  answers = { 'GET /repos/acme/shop/compare/aaa1...bbb2': commits('Fixes SHOP-1A'), [`GET ${ISSUES}/SHOP-1A/`]: [200, issue], [`PUT ${ISSUES}/42/`]: [403, { detail: 'You do not have permission' }] };
+  const { failed, log } = await resolve();
+  assert.ok(failed);
+  assert.match(log, /::error::Sentry does not let this token change issues\. It needs "Issue & Event: Read & Write"[^\n]*create a new one/);
 });
 
 // ---------------------------------------------------------------- propose
@@ -554,9 +618,9 @@ test('propose writes nothing when there is a reason against it', async (context)
     'nothing changed': [{ change: () => {} }, /changed nothing/],
     'the tests fail with the fix': [{ WITH: 'fail' }, /do not pass/],
     'a forbidden file': [{ change: (repo) => writeFileSync(path.join(repo, 'package.json'), '{}') }, /only people may change: `package\.json`/],
-    'a result that got lost': [{ WITHOUT: '', WITH: '', OLD: '' }, /their result got lost/],
-    'only the result of the old tests got lost': [{ OLD: '' }, /their result got lost/],
-    'whether there are tests got lost': [{ TESTS: '', WITHOUT: '', WITH: '', OLD: '' }, /their result got lost/],
+    'a result that got lost': [{ WITHOUT: '', WITH: '', OLD: '' }, /the result got lost/],
+    'only the result of the old tests got lost': [{ OLD: '' }, /the result got lost/],
+    'whether there are tests got lost': [{ TESTS: '', WITHOUT: '', WITH: '', OLD: '' }, /the result got lost/],
     'it cannot be built any more': [{ TESTS: 'builds', WITHOUT: 'none', WITH: 'fail', OLD: 'none' }, /do not pass/],
     'a test that is gone': [{ tests: true, change: (repo) => { writeFileSync(path.join(repo, 'src/cart.js'), 'fixed\n'); rmSync(path.join(repo, 'test/cart.test.js')); } }, /deletes tests, or files that belong to them: `test\/cart\.test\.js`/],
     'a copy of this project': [{ COPIED: 'true', change: (repo) => writeFileSync(path.join(repo, 'codex.toml'), 'x') }, /only people may change: `codex\.toml`/],
@@ -648,8 +712,12 @@ test('propose says so when nothing was tested, and how Codex runs the tests', as
   const cases = {
     'there are tests': [{}, /and pass with them[^]*<details><summary>How Codex installs and tests this project<\/summary>\n\nThe tests in `e2e` need a browser\.\n\nIt runs this on a new machine:\n\n~~~~~~~~bash\nnpm ci\n~~~~~~~~\n\nAnd this without a network:\n\n~~~~~~~~bash\nbash run\.sh\n~~~~~~~~\n\nIf something is wrong, write into the `AGENTS\.md` or `CLAUDE\.md` in the root folder how it has to be/],
     'there are none': [{ TESTS: 'none', learned: { 'test.sh': '' }, ...skipped }, /Nothing was tested\.\*\* Codex has found no tests in this project, or not how they run\.[^]*npm ci\n~~~~~~~~\n\nIf something is wrong/],
-    'they have failed before': [{ TESTS: 'fail', ...skipped }, /Nothing was tested\.\*\* The tests did not work here, although nothing was changed yet\.[^]*bash run\.sh/],
+    'they have failed before': [{ TESTS: 'fail', ...skipped }, /Nothing was tested\.\*\* The tests of this project did not work here, although nothing was changed yet\.[^]*bash run\.sh/],
     'nobody would notice if they failed': [{ TESTS: 'blind', ...skipped }, /Nothing was tested/],
+    'the check of the syntax failed before': [{ TESTS: 'fail', learned: { 'test.sh': '# no tests\nphp -l index.php\n' }, ...skipped }, /Nothing was tested\.\*\* This project has no tests that run here\. Its build or the check of its syntax has failed before/],
+    'the check of the syntax notices nothing': [{ TESTS: 'blind', learned: { 'test.sh': '# no tests\ntrue\n' }, ...skipped }, /This project has no tests that run here\. And its `test\.sh` would not notice a mistake/],
+    'the installation failed': [{ TESTS: 'setup', learned: { 'test.sh': '# no tests\nphp -l index.php\n' }, ...skipped }, /Nothing was tested\.\*\* This project could not be installed here, although nothing was changed yet\. Codex looks at that again/],
+    'it can only be built, and test.sh says so': [{ TESTS: 'builds', learned: { 'test.sh': '# no tests\nphp -l index.php\n' }, WITHOUT: 'none', WITH: 'pass', OLD: 'none' }, /^(?![^]*tests pass)[^]*\*\*This project has no tests that run here\.\*\* `test\.sh` only builds the application or checks its syntax, and that still works[^]*so try it yourself/],
     'it can only be built': [{ TESTS: 'builds', WITHOUT: 'none', WITH: 'pass', OLD: 'none' }, /^(?![^]*tests pass)[^]*can still be built with this change\. But `test\.sh` uses \*\*no file of the tests\*\*/],
     'Codex has not found out anything': [{ TESTS: 'none', learned: { 'setup.sh': '', 'test.sh': '', 'note.txt': '' }, ...skipped }, /^(?![^]*<details>)[^]*Nothing was tested/],
   };
@@ -661,6 +729,41 @@ test('propose says so when nothing was tested, and how Codex runs the tests', as
       const { output, log } = await propose(options);
       assert.ok(output.url, log);
       assert.match(body('POST /repos/acme/shop/pulls').body, expected);
+    });
+  }
+});
+
+test('without tests, propose goes by the script of the agent', async (context) => {
+  const answer = { ...good, script: 'php replay.php' };
+  const run = { TESTS: 'none', WITHOUT: 'none', WITH: 'none', OLD: 'none', SCRIPT_WITHOUT: 'fail', SCRIPT_WITH: 'pass', SCRIPT_NONSENSE: 'fail', SHOWN_WITHOUT: 'a crash', SHOWN_WITH: 'page 2' };
+  const built = { TESTS: 'builds', WITH: 'pass', learned: { 'test.sh': '# no tests\nphp -l index.php\n' } };
+  const cases = {
+    'it shows the fix': [{}, /fails without this change, and passes with it[^]*~\na crash\n~[^]*~\npage 2\n~[^]*~bash\nphp replay\.php\n~/],
+    'the application is also built': [built, /fails without this change, and passes with it[^]*`test\.sh` only builds the application/],
+    'it proves nothing': [{ SCRIPT_WITHOUT: 'pass' }, /also passes without this change/],
+    'it does not use the changed files': [{ SCRIPT_NONSENSE: 'pass' }, /also passes with a line of nonsense at the beginning and at the end of the changed files/],
+    'the fix brings a new file': [{ change: (repo) => writeFileSync(path.join(repo, 'src/guard.js'), 'x\n') }, /New files were missing then, and that alone can make it fail/],
+    'it does not pass': [{ SCRIPT_WITH: 'fail' }, /no pull request[^]*that script does not pass \(fail\)/],
+    'the application cannot be built any more': [{ ...built, WITH: 'fail' }, /no pull request[^]*do not pass with the fix \(fail\)/],
+    'its result got lost': [{ SCRIPT_WITH: '' }, /no pull request[^]*result got lost/],
+    'the installation fails': [{ TESTS: 'setup' }, /This project could not be installed here[^]*fails without this change, and passes with it/],
+    'there is a new test, so nobody has run it': [{ TESTS: 'pass', WITHOUT: 'fail', WITH: 'pass', OLD: 'pass', SCRIPT_WITHOUT: '', SCRIPT_WITH: '', learned: {} }, /^(?![^]*replay)[^]*and pass with them/],
+    'there are tests, but none can reach this part': [{ TESTS: 'pass', WITH: 'pass', learned: {} }, /No new test was found for the error[^]*For the error itself, the agent has written a script[^]*~bash\nphp replay/],
+    'there is a new test, but it passes without the fix, too': [{ TESTS: 'pass', WITHOUT: 'pass', WITH: 'pass', OLD: 'pass', learned: {} }, /prove nothing about the error[^]*For the error itself, the agent has written a script/],
+    'the patch has a test that nobody runs': [{ ...built, WITHOUT: 'pass', OLD: 'pass' }, /^(?![^]*found no way)[^]*fails without this change, and passes with it/],
+    'the tests fail with the fix, so nobody has run it': [{ TESTS: 'pass', WITH: 'fail', SCRIPT_WITHOUT: '', SCRIPT_WITH: '', learned: {} }, /no pull request[^]*The tests do not pass with the fix \(fail\)/],
+    'the check of the syntax failed because of this error': [{ TESTS: 'fail', learned: { 'test.sh': '# no tests\nphp -l index.php\n' } }, /\*\*This project has no tests that run here\.\*\* So the agent/],
+    'its words got lost': [{ SHOWN_WITHOUT: '' }, /Without this change, it prints:\n\n~+\n\(lost, because GitHub drops everything that contains a secret\)\n~/],
+  };
+  for (const [name, [options, expected]] of Object.entries(cases)) {
+    await context.test(name, async () => {
+      calls = [];
+      answers = accepting();
+      for (const folder of ['repo', 'brief', 'work', 'learned']) rmSync(path.join(home, folder), { recursive: true, force: true });
+      const { output, log } = await propose({ answer, learned: { 'test.sh': '' }, ...run, ...options });
+      const text = body('POST /repos/acme/shop/pulls')?.body;
+      assert.equal(Boolean(output.url), !expected.source.includes('no pull request'), log);
+      assert.match(text ?? log, expected);
     });
   }
 });

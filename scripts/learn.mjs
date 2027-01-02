@@ -14,12 +14,12 @@
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { FILES, inBox } from './box.mjs';
+import { inBox } from './box.mjs';
 import { isTest, TEST_SETTINGS } from './check.mjs';
 import { fail, output, summary } from './common.mjs';
 import { git, tokensUsed } from './pack.mjs';
 import { bill, show } from './pull-request.mjs';
-import { canTest, install, readScripts, runTests, traceOf, tryScripts } from './try.mjs';
+import { broken, canTest, CODE, install, isTested, readScripts, runTests, saysNoTests, traceOf, tryScripts } from './try.mjs';
 
 const TOOLS = path.join(import.meta.dirname, '..');
 const VARIABLES = path.join(TOOLS, 'variables.json');
@@ -35,32 +35,28 @@ if (mode === 'try') {
 
 const { HOME, RUNNER_TEMP, SCRIPTS, LOG, SETUP_TOKEN, CODEX, NOTE, MODEL } = process.env;
 const WORKED = path.join(RUNNER_TEMP, 'worked');
-const CODE = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|py|rb|php|java|kts?|scala|groovy|go|rs|zig|d|cs|fs|vb|swift|dart|elm|exs?|erl|clj|c|cc|cpp|h|hpp|m|mm|lua|pl|r|jl|hs|ml|gd|ps1|sh)$/i;
-
-/** For a run that has to fail: puts two lines into these files that make no sense in any language. */
-const broken = (files) => ({
-  files: { broken: files.join('\0') },
-  first: `xargs --null --arg-file=${FILES}/broken sed -i -e '1i) broken on purpose (' -e '$a) broken on purpose ('`,
-});
 
 /**
  * Like tryScripts. But Codex has written test.sh itself, and it knows that 0 means success. So this also looks whether the script
- * fails if the files of the tests are broken. If not, it can still be one that builds the application: "builds". Otherwise it
- * is worth nothing: "blind".
+ * fails if the files of the tests are broken. If not, or if it says itself that it runs no tests, it can still be one that builds
+ * the application: "builds". Otherwise it is worth nothing: "blind".
  */
 async function prove(folder, start) {
   const result = await tryScripts(folder, start);
   if (result !== 'pass') return result;
   const all = git(['ls-files', '-z'], { encoding: 'utf8' }).split('\0').filter((file) => lstatSync(file, { throwIfNoEntry: false })?.isFile());
   const [tests, code] = [all.filter((file) => isTest(file) && !TEST_SETTINGS.test(file)), all.filter((file) => !isTest(file) && CODE.test(file))];
-  if (!tests.length && !code.length) return result; // there is nothing here that could be broken
+  const tested = !saysNoTests(readScripts(folder).test);
+  if (!code.length && !(tested && tests.length)) return tested ? result : 'builds'; // there is nothing here that could be broken
   const notices = async (what, files) => files.length > 0 && await runTests(readScripts(folder).test, `With broken files of the ${what}. This has to fail.`, broken(files)) !== 'pass';
-  if (await notices('tests', tests)) {
-    console.log('With broken files of the tests, test.sh fails, as it should. Both scripts work.');
+  if (tested && await notices('tests', tests)) {
+    console.log('With broken files of the tests, test.sh fails, as it should. Both scripts work. But if test.sh runs no tests, and only builds the application or checks its syntax, it has to say so with the line "# no tests". Then try it once more, because only the last version that has passed counts.');
     return 'pass';
   }
   if (await notices('application', code)) {
-    console.log('With broken files of the application, test.sh fails, but it uses no file of the tests. So it only seems to build the application. That is right if there are no tests for it.');
+    console.log(tested
+      ? 'With broken files of the application, test.sh fails, but it uses no file of the tests. So it only seems to build the application. If there are no tests for it, also none inside of the source files, test.sh has to say so with the line "# no tests". Then try it once more, because only the last version that has passed counts.'
+      : 'With broken files of the application, test.sh fails, as it should. Both scripts work.');
     return 'builds';
   }
   console.log('It does not work: test.sh would not notice any mistake.');
@@ -125,7 +121,7 @@ function save() {
   if (SETUP_TOKEN && [setup, test, note].some((text) => text.includes(traceOf(SETUP_TOKEN)))) throw new Error('Codex has written down the token for private packages, so its scripts are not used.');
   // An application without tests has an empty test.sh. That is not the same as a Codex that was stopped before it came to that
   const scripts = { setup, test: test || (CODEX === 'success' ? '' : 'echo "Codex has not finished this script."; exit 1\n'), note };
-  const title = works ? '### Codex has found out how the tests run' : scripts.test ? '### Codex did not get the tests to pass' : '### Codex has found no tests';
+  const title = works ? `### Codex has found ${isTested('pass', test) ? 'out how the tests run' : 'no tests, but a way to check the application'}` : scripts.test ? '### Codex did not get the tests to pass' : '### Codex has found no tests';
   summary([title, show(scripts), bill({ model: MODEL, tokens })].join('\n\n'));
   if (!setup && !test) return;
   // Always all three, because they replace older ones, and nothing else that lies there

@@ -1,4 +1,5 @@
-// Job "check": do the tests fail without the fix, do they pass with it, and do they also pass as they were before?
+// Job "check": do the tests fail without the fix, do they pass with it, and do they also pass as they were before? In a project
+// without tests, it asks the same of the script with which the agent shows its fix.
 //
 // There is no secret on this machine but the token for private packages, if there is one. And the tests run in a closed box,
 // because an AI that has read text from strangers wrote some of them.
@@ -6,10 +7,11 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { FILES } from './box.mjs';
+import { excerpt, FILES } from './box.mjs';
 import { fail, isMain, output, summary } from './common.mjs';
 import { git } from './pack.mjs';
-import { installWell, readScripts, runTests } from './try.mjs';
+import { readAnswer } from './pull-request.mjs';
+import { broken, canTest, CODE, installWell, readScripts, runTests } from './try.mjs';
 
 const TEST_FOLDERS =
   /(?:^|\/)(?:[Tt]ests?|[^/]+[-_.][Tt]ests|[^/]*[a-z0-9]Tests|[Uu]nit[-_]?[Tt]ests?|(?:android|common|jvm|ios|js|integration|functional)Test|[Tt]est[-_]?(?:utils?|data|helpers?|support|fixtures?)|testing|__(?:tests|mocks|snapshots|fixtures)__|specs?|e2e|cypress|fixtures|mocks)\//;
@@ -29,6 +31,15 @@ export function sortOut(changes, test = '') {
   const belongs = ({ path: file }) => isTest(file) || scripts.some((script) => file === script || file.endsWith(`/${script}`));
   return { fix: changes.filter((change) => !belongs(change)), tests: changes.filter(belongs) };
 }
+
+/** What counts as the fix for the script of the agent. Some applications have files that only look like tests. */
+export function fixOf(changes) {
+  const { fix, tests } = sortOut(changes);
+  return fix.length ? fix : tests;
+}
+
+/** Whether the script of the agent has something to add: not if a test has shown the error. `tests`: what prove() has said. */
+export const needsScript = (tests, without) => !(tests === 'pass' && ['fail', 'timeout'].includes(without));
 
 /** Lists the files of a patch. The status is a letter: "A" for a new file, "D" for one that is gone. */
 export function filesOf(patch, cwd) {
@@ -65,12 +76,41 @@ export async function judge(patch, test, run = runTests) {
   return result;
 }
 
+/**
+ * The same for the script of the agent, and what it has printed each time. The third run shows whether it uses the changed files at
+ * all: with nonsense in them, it has to fail. That finds mistakes and no lies, because a script can notice what is going on.
+ */
+export async function replay(patch, script, run = runTests) {
+  const one = async (title, changes) => {
+    const printed = excerpt(1_000, 2_000);
+    const result = await run(script, title, changes, (part) => { process.stdout.write(part); printed.add(part); });
+    return [result, String(printed).trim() || '(nothing)'];
+  };
+  const fix = fixOf(filesOf(patch, process.cwd())); // a test that the script starts has to be there in every run
+  const [without, shownWithout] = await one('The script of the agent, without the fix. This has to fail.', patched(patch, fix));
+  const fixed = patched(patch);
+  const [withFix, shownWith] = await one('The script of the agent, with the fix. This has to pass.', fixed);
+  const files = fix.filter(({ status }) => status !== 'D').map((change) => change.path);
+  const nonsense = broken(files);
+  const [used] = without !== 'pass' && withFix === 'pass' && files.length && files.every((file) => CODE.test(file))
+    ? await one('The script of the agent, with nonsense in the changed files. This has to fail.', { files: { ...fixed.files, ...nonsense.files }, first: `${fixed.first} && ${nonsense.first}` })
+    : ['none'];
+  return { 'script-without': without, 'script-with': withFix, 'script-nonsense': used, 'shown-without': shownWithout, 'shown-with': shownWith };
+}
+
 async function main() {
-  const { PATCH, SCRIPTS } = process.env;
-  await installWell(SCRIPTS);
-  const result = await judge(PATCH, readScripts(SCRIPTS).test);
+  const { PATCH, SCRIPTS, TESTS, ANSWER } = process.env;
+  const { script } = readAnswer(readFileSync(ANSWER, 'utf8'));
+  // If the installation has failed in "fix" already, the script has passed there without it
+  await installWell(SCRIPTS).catch((error) => { if (TESTS !== 'setup') throw error; console.log(error.message); });
+  const result = canTest(TESTS) ? await judge(PATCH, readScripts(SCRIPTS).test) : { without: 'none', with: 'none', old: 'none' };
+  if (script && needsScript(TESTS, result.without) && ['none', 'pass'].includes(result.with)) Object.assign(result, await replay(PATCH, script));
   output(result);
-  summary(`| Tests | Result |\n| --- | --- |\n| without the fix | ${result.without} |\n| with everything | ${result.with} |\n| with the fix, but with the tests as they were before | ${result.old} |`);
+  const rows = {
+    'test.sh, without the fix': result.without, 'test.sh, with everything': result.with, 'test.sh, with the fix, but with the tests as they were before': result.old,
+    'the script of the agent, without the fix': result['script-without'], 'the script of the agent, with the fix': result['script-with'], 'the script of the agent, with nonsense in the changed files': result['script-nonsense'],
+  };
+  summary(['| What has run | Result |', '| --- | --- |', ...Object.entries(rows).filter(([, value]) => value).map((row) => `| ${row.join(' | ')} |`)].join('\n'));
 }
 
 if (isMain(import.meta)) {

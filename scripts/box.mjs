@@ -8,6 +8,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { HOST, isThere, NETWORK, startDocker, stopDocker } from './docker.mjs';
 
 const MINUTES = 15; // learn.md says ten. Only the tests of this project set another limit, as a variable
@@ -42,7 +43,7 @@ export function makeHome(image, home, { uid, gid }, folder) {
 }
 
 /** Variables that the workflow gives to its own steps. A Makefile could take such a name for its own. */
-export const isOurs = (name) => /^(?:PATCH|SCRIPTS|TESTS|LOG)$/.test(name);
+export const isOurs = (name) => /^(?:PATCH|ANSWER|SCRIPTS|TESTS|LOG)$/.test(name);
 /**
  * The tests get the variables of the machine, such as JAVA_HOME. Left out are GitHub's own, and names that sound like a secret,
  * which the agent does not get to see either.
@@ -87,6 +88,25 @@ export function containerArguments({ image, name, command, first = '', cwd, copy
     // for services that have ended. Without it they would stay in the list of processes, and "pg_ctl stop" would wait for ever
     image, '/bin/bash', '-c', 'trap "exit 130" INT TERM; /usr/bin/timeout --kill-after=10 "$@" & wait $!', 'box', `${minutes}m`, '/bin/bash', '-c', SCRIPT, command, first,
   ];
+}
+
+/** Keeps the beginning and the end of what a program prints, and not the rest. An endless loop can print a lot. */
+export function excerpt(first, last) {
+  let [start, end, length] = ['', '', 0];
+  const decoder = new StringDecoder(); // a letter can come in two parts
+  return {
+    add(chunk) {
+      const part = decoder.write(chunk);
+      length += part.length;
+      const room = first - start.length;
+      start += part.slice(0, room);
+      end = (end + part.slice(room)).slice(-last);
+    },
+    toString() {
+      const missing = length - start.length - end.length;
+      return `${start}${missing > 0 ? `\n[... ${missing} characters are left out here ...]\n` : ''}${end}`.toWellFormed(); // the cut can go through an emoji
+    },
+  };
 }
 
 /** Where the box finds `files`, seen from the repository. Nothing that changes there is a change of the project. */

@@ -39,8 +39,10 @@ in a closed box: a container without network and without `sudo`.
 - It has to end with another code than 0 if a single test fails, and it must really run them every time. Some tools say "up to
   date" instead, or find no tests and call that a success.
 - It may take ten minutes. If all tests take longer, choose those that cover the most in that time.
-- If the project has no tests, build it here, or check its types. If there is nothing like that either, leave this script away.
-  Then a try ends with 1, and that is fine.
+- If the project has no tests that can run here, build it here, or check its types or its syntax. Then write the line `# no tests`
+  into this script, so that nobody takes that for tests. Also then, setup.sh installs everything that the application needs to
+  run, such as its packages and the images of its services: the other agent runs its code with a script of its own, and it has no
+  network. If there is nothing to build or to check, leave test.sh away. Then a try ends with 1, and that is fine.
 
 # How to work
 
@@ -63,8 +65,9 @@ has an address and a password for it.
 Both scripts together can take a while. Wait for them in one call, with a loop around `write_stdin` and a `yield_time_ms` of
 300000, and do not ask every few seconds.
 
-If the tests cannot run here at all, that is a good answer, too. Then leave test.sh away and say why. But if only something is
-missing that people can add, such as a token, leave your best version of both scripts and say what it is.
+If the tests cannot run here at all, that is a good answer, too. Then do what is written above for a project without tests, and
+say why. But if only something is missing that people can add, such as a token, leave your best version of both scripts and say
+what it is.
 
 Some things that others have run into:
 
