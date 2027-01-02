@@ -12,8 +12,9 @@ A person reviews what you change before anything is merged.
    request that was sent twice.
 4. {{first}}
 5. Make the smallest change that removes the cause. If the application can still do what these people wanted, it has to do
-   that, and not show an error page. If it cannot, it does what this project does in such cases elsewhere. Build nothing new
-   for that.
+   that. If it cannot, it tells them what they can do next, with what the project already has for that, such as a page with a
+   message or an answer of its API. An error page or "not found" is only right for requests that make no sense, for example
+   from a bot.
 6. {{test}}
 
 # Rules
