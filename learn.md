@@ -40,9 +40,12 @@ in a closed box: a container without network and without `sudo`.
   date" instead, or find no tests and call that a success.
 - It may take ten minutes. If all tests take longer, choose those that cover the most in that time.
 - If the project has no tests that can run here, build it here, or check its types or its syntax. Then write the line `# no tests`
-  into this script, so that nobody takes that for tests. Also then, setup.sh installs everything that the application needs to
-  run, such as its packages and the images of its services: the other agent runs its code with a script of its own, and it has no
-  network. If there is nothing to build or to check, leave test.sh away. Then a try ends with 1, and that is fine.
+  into this script, so that nobody takes that for tests. Also then, setup.sh installs what the other agent needs to run the code
+  with a script of its own, because it has no network. If the application can start here, that is everything that the application
+  needs, such as its packages and the images of its services. If it cannot, for example because a private framework is missing,
+  install only the language in the right version and the packages of the project, and no database, no web server and no extensions
+  that have to be compiled: all of this is installed twice for every error, and every run starts with a copy of it. If there is
+  nothing to build or to check, leave test.sh away. Then a try ends with 1, and that is fine.
 
 # How to work
 
