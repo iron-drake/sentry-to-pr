@@ -45,6 +45,69 @@ test('a library is not taken for a file of the repository', () => {
   assert.deepEqual(filesIn(unmarked), ['shop/cart.py']);
 });
 
+/** What the report says about frames with these paths on the server. A pair is [absPath, filename]. */
+const placed = (paths, ...onServer) => {
+  const frames = onServer.map((path) => (Array.isArray(path) ? path : [path, path])).map(([absPath, filename]) => frame({ absPath, filename }));
+  return toReport(issue, event(frames), paths).exceptions[0].frames.map(({ file, one_of }) => file ?? one_of ?? null);
+};
+
+test('code from outside of the repository is not taken for a file with a similar path', () => {
+  const paths = ['application/library/ShopController.php', 'application/library/Social/Adapter/Abstract.php', 'application/library/Shop/View/Abstract.php', 'application/library/Db/Table.php', 'application/models/Registry.php'];
+  const own = ['/var/www/shop/application/library/ShopController.php', '/ShopController.php'];
+  // PHP cuts the include path off the file name, so that one must not be asked once the full path has said no
+  const foreign = [
+    ['/var/www/framework/library/Acme/Db/Adapter/Abstract.php', '/Acme/Db/Adapter/Abstract.php'],
+    ['/var/www/framework/library/Acme/View/Abstract.php', '/Acme/View/Abstract.php'],
+    ['/var/www/framework/library/Acme/Db/Table.php', '/Acme/Db/Table.php'],
+    ['/var/www/framework/library/Registry.php', '/Registry.php'],
+  ];
+  assert.deepEqual(placed(paths, own, ...foreign), [paths[0], null, null, null, null], 'next to the application');
+  const inside = foreign.map(([path, name]) => [path.replace('/var/www/', '/var/www/shop/'), name]);
+  assert.deepEqual(placed(paths, ...inside, own), [null, null, null, null, paths[0]], 'in the same folder, and before our own frame');
+  assert.deepEqual(placed(['src/shop/cart.js', 'src/db/table.js'], 'C:\\site\\src\\shop\\cart.js', 'C:\\framework\\db\\table.js'), ['src/shop/cart.js', null]);
+  assert.deepEqual(placed(['src/shop/cart.js', 'src/db/table.js'], 'file:///site/src/shop/cart.js', 'file:///framework/db/table.js'), ['src/shop/cart.js', null]);
+});
+
+test('the other exceptions of the same event tell where the repository is, too', () => {
+  const values = ['/srv/shop/src/shop/cart.py', '/srv/framework/db/table.py'].map((path) => ({ type: 'E', value: 'm', stacktrace: { frames: [frame({ absPath: path, filename: path })] } }));
+  const report = toReport(issue, { entries: [{ type: 'exception', data: { values } }] }, ['src/shop/cart.py', 'src/db/table.py']);
+  assert.deepEqual(filesIn(report), ['src/shop/cart.py']);
+});
+
+test('files are still found if the server has other folders than the repository', () => {
+  // COPY backend /app
+  const backend = ['backend/main.py', 'backend/shop/cart.py', 'backend/shop/db/table.py', 'shared/money/round.py', 'manage.py'];
+  assert.deepEqual(placed(backend, '/app/shop/cart.py', '/app/shop/db/table.py', ['/app/main.py', 'main.py']), ['backend/shop/cart.py', 'backend/shop/db/table.py', 'backend/main.py']);
+  // And COPY shared /app/shared: one path fits completely, the others lack the first folder
+  assert.deepEqual(placed(backend, '/app/shared/money/round.py', '/app/shop/cart.py', ['/app/main.py', 'main.py']), ['shared/money/round.py', 'backend/shop/cart.py', 'backend/main.py']);
+  // A name alone is too little to say where the repository is
+  assert.deepEqual(placed(backend, '/srv/manage.py', '/app/shop/cart.py'), ['manage.py', 'backend/shop/cart.py']);
+  // The same file twice does not say it either
+  assert.deepEqual(placed(['shop/cart.py', 'backend/shop/cart.py', 'backend/db/table.py'], '/app/shop/cart.py', '/srv/db/table.py'), [['shop/cart.py', 'backend/shop/cart.py'], 'backend/db/table.py']);
+  // Two folders on the server, both complete
+  assert.deepEqual(placed(['src/shop/cart.js', 'src/db/table.js'], '/srv/releases/41/src/shop/cart.js', '/srv/current/src/db/table.js'), ['src/shop/cart.js', 'src/db/table.js']);
+});
+
+test('only full paths on a server are compared with each other', () => {
+  const paths = ['web/src/page.tsx', 'shared/src/money.ts', 'server/src/api.ts', 'src/main/java/com/acme/Cart.java', 'src/main/java/com/acme/db/Table.java'];
+  assert.deepEqual(placed(paths, '/app/server/src/api.ts', 'webpack-internal:///(ssr)/../shared/src/money.ts', 'webpack-internal:///(rsc)/./src/page.tsx'), ['server/src/api.ts', 'shared/src/money.ts', 'web/src/page.tsx']);
+  assert.deepEqual(placed(paths, '/app/server/src/api.ts', 'app:///dist/src/page.tsx'), ['server/src/api.ts', 'web/src/page.tsx']);
+  const java = (module, filename) => frame({ module, filename, absPath: filename });
+  const report = toReport(issue, event([java('com.acme.Cart', 'Cart.java'), java('com.acme.db.Table', 'Table.java')]), paths);
+  assert.deepEqual(filesIn(report), paths.slice(3));
+  // Without a full path there is nothing to compare, so the file name has to do
+  assert.deepEqual(placed(paths, '/app/server/src/api.ts', [null, '/page.tsx']), ['server/src/api.ts', 'web/src/page.tsx']);
+  // Anybody can send an event, so a path may be anything
+  const odd = toReport(issue, event([frame({ absPath: ['/app/x.py'] }), frame({ absPath: 7 })]), ['shop/cart.py']);
+  assert.deepEqual(filesIn(odd), ['shop/cart.py']);
+});
+
+test('if several files fit, the file name can still tell which', () => {
+  const paths = ['shared/money/round.ts', 'packages/web/src/index.ts', 'packages/api/src/index.ts'];
+  assert.deepEqual(placed(paths, '/app/shared/money/round.ts', '/app/src/index.ts'), [paths[0], paths.slice(1)]);
+  assert.deepEqual(placed(paths, '/app/shared/money/round.ts', ['/app/src/index.ts', 'app:///packages/api/src/index.ts']), [paths[0], paths[2]]);
+});
+
 test('variables are described and not quoted', () => {
   assert.deepEqual(shape({ user: 'None', count: '0', name: "'Alice Example'", items: '[]', cart: '<Cart object at 0x7f>', at: 'datetime.datetime(2027, 1, 1)', raw: { a: "'x'" }, list: ['1', '2'] }), {
     user: 'None', count: '0', name: 'text with 13 characters', items: '[]', cart: '<Cart>', at: '<datetime.datetime>', raw: 'object with 1 keys', list: 'list with 2',
