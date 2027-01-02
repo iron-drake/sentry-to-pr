@@ -4,9 +4,10 @@ An error shows up in Sentry, and a little later there is a draft pull request in
 by [Codex](https://github.com/openai/codex-action) and, if possible, a test that fails without it. You add one file and two
 secrets. How your project is installed and tested, Codex finds out by itself.
 
-It repaired its first real error on January 2, 2027, in a web application without tests. That took 13 minutes and cost $0.31,
-plus GitHub's machines. The fix was right, but it answered a second click on the same button with an error page, so a person
-still changed one line. What came out of that is in here now: [what it does without tests](#if-there-are-no-tests).
+It has tried three real errors so far, in January 2027, all in a web application without tests. It found the right cause each
+time, but only one of the three fixes could stay as it was. The other two answered ordinary clicks with "not found", so a person
+corrected them. What came out of that is in here now, for example [what it does without tests](#if-there-are-no-tests). The runs
+took 13 to 28 minutes and cost $0.31 to $0.75 at OpenAI.
 
 ## Set it up
 
@@ -70,16 +71,17 @@ copy of the repository. While Codex works, it can use the same box as often as i
 
 ### If there are no tests
 
-Or if they need more than a machine on GitHub has, or if none can reach the code in question. Then Codex shows in another way that its fix works. It writes a script that
-runs the real code, with small stand-ins for what is missing, such as the framework, the database or the session. The script
-plays the error and what people do around it, for example a second click or a session that is over, and prints what they see.
-`check` runs it on a fresh machine, without the fix and with it, and both answers are in the pull request. Then it runs it once
-more with nonsense in the changed files, to see whether the script uses them at all. If it does not pass with the fix, there is no
-pull request.
+Or if they need more than a machine on GitHub has, or if none can reach the code in question. Then Codex shows in another way that
+its fix works. It writes a script that runs the real code, with small stand-ins for what is missing, such as the framework, the
+database or the session. The script plays the error and what people do around it, for example a second click or a session that is
+over, and prints what they see. `check` runs it on a fresh machine, without the fix and with it, and both answers are in the pull
+request. Then it runs it once more with nonsense in the changed files, to see whether the script uses them at all. If it does not
+pass with the fix, there is no pull request.
 
-But only Codex has decided what this script plays, and the stand-ins are its own idea of the rest. So read it, and try such a fix
-in the real application before you merge it. And if Codex finds no way to run the code at all, it repairs the error anyway, and the
-pull request says that nothing was tested.
+But only Codex has decided what this script plays and what counts as right, and the stand-ins are its own idea of the rest. One of
+the real fixes passed although its script printed "404" for two ordinary situations. So read what it prints, and try such a fix in
+the real application before you merge it. And if Codex finds no way to run the code at all, it repairs the error anyway, and the pull
+request says that nothing was tested.
 
 ### What is a test
 
@@ -120,13 +122,13 @@ How often Codex finds the way, I have not measured yet. In a trial, Claude took 
 
 ## What it costs
 
-Expect $0.20 to $0.80 for an attempt, as of January 2027. The first real one cost $0.10 for Codex and about as much for GitHub's
-machines. The benchmarks are more expensive, and so are some real projects:
+Expect $0.20 to $0.80 for an attempt, as of January 2027. The first three real ones cost $0.10, $0.30 and $0.31 for Codex, and
+$0.10 to $0.19 for GitHub's machines. The benchmarks are more expensive, and so are some real projects:
 
 - **OpenAI:** two benchmarks measured [$0.57](https://artificialanalysis.ai/agents/coding-agents/comparisons/claude-code-vs-codex)
   and [$0.69](https://cognition.com/frontiercode) per task for `gpt-6.2-sol` with medium effort, which is the default here. The
   pull request says what it was in your case.
-- **Getting to know your tests:** $0.21 in the first real project, and by my own estimate up to $3 in a large one. That comes
+- **Getting to know your tests:** $0.21 and $0.45 in the first real project, and by my own estimate up to $3 in a large one. That comes
   about once a month for each application, and again when the scripts stop working or when your `AGENTS.md` changes, which can be every week in a busy project. For each version of that file,
   three runs a week is the limit. The summary of the run says what it was.
 - **GitHub:** about ten cents in a private repository, if Codex works for eight minutes and your tests need one. With tests
@@ -221,7 +223,7 @@ concerns these pull requests goes here, in at most 1,000 characters:
     with:
       instructions: |
         Start titles with "fix:".
-        If ordinary visitors can run into the error, show them what they can do next, and not a 404.
+        Describe the change in simple words, for people who do not know the code.
 ```
 
 Codex sees this when it fixes an error, and not while it gets to know your tests. So it does not learn them again when you change
